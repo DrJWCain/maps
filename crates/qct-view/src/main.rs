@@ -5,12 +5,13 @@ mod tile_cache;
 mod view;
 
 use bytemuck::cast_slice;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -43,6 +44,17 @@ struct AppState {
     dragging: bool,
     last_cursor: Option<(f64, f64)>,
     last_status_at: Instant,
+    // Active touch finger id -> last known screen position. Drives one-finger
+    // pan and two-finger pinch; ≥3 fingers are ignored. While non-empty, mouse
+    // drag is suppressed so OS-synthesised mouse events don't double-pan.
+    touches: HashMap<u64, (f64, f64)>,
+    pinch_prev: Option<PinchState>,
+}
+
+#[derive(Clone, Copy)]
+struct PinchState {
+    midpoint: (f64, f64),
+    distance: f64,
 }
 
 impl App {
@@ -128,6 +140,8 @@ impl ApplicationHandler for App {
             dragging: false,
             last_cursor: None,
             last_status_at: Instant::now(),
+            touches: HashMap::new(),
+            pinch_prev: None,
         });
         self.state.as_ref().unwrap().window.request_redraw();
     }
@@ -173,7 +187,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x, position.y);
-                if s.dragging {
+                // Touchscreen synthesises mouse events on Windows; ignore the
+                // pan path while a finger is down so we don't double-actuate.
+                if s.dragging && s.touches.is_empty() {
                     if let Some((lx, ly)) = s.last_cursor {
                         let dx = pos.0 - lx;
                         let dy = pos.1 - ly;
@@ -185,8 +201,56 @@ impl ApplicationHandler for App {
                 s.last_cursor = Some(pos);
             }
             WindowEvent::MouseInput { state: btn_state, button: MouseButton::Left, .. } => {
+                if !s.touches.is_empty() {
+                    // Touch-derived mouse event; the Touch handler is driving the gesture.
+                    return;
+                }
                 s.dragging = btn_state == ElementState::Pressed;
                 s.last_cursor = s.cursor;
+            }
+            WindowEvent::Touch(Touch { id, phase, location, .. }) => {
+                let pos = (location.x, location.y);
+                match phase {
+                    TouchPhase::Started => {
+                        s.touches.insert(id, pos);
+                        // Cancel any in-flight mouse drag — touch takes over.
+                        s.dragging = false;
+                        refresh_pinch_snapshot(s);
+                    }
+                    TouchPhase::Moved => {
+                        let Some(prev) = s.touches.insert(id, pos) else { return };
+                        match s.touches.len() {
+                            1 => {
+                                let dx = pos.0 - prev.0;
+                                let dy = pos.1 - prev.1;
+                                s.view.pan_screen(dx, dy);
+                                s.window.request_redraw();
+                            }
+                            2 => {
+                                let pts: Vec<(f64, f64)> = s.touches.values().copied().collect();
+                                let new_mid = (
+                                    (pts[0].0 + pts[1].0) * 0.5,
+                                    (pts[0].1 + pts[1].1) * 0.5,
+                                );
+                                let new_dist = (pts[0].0 - pts[1].0).hypot(pts[0].1 - pts[1].1);
+                                if let Some(prev_p) = s.pinch_prev {
+                                    let factor = new_dist / prev_p.distance.max(1.0);
+                                    s.view.zoom_about(factor, new_mid.0, new_mid.1);
+                                    let dx = new_mid.0 - prev_p.midpoint.0;
+                                    let dy = new_mid.1 - prev_p.midpoint.1;
+                                    s.view.pan_screen(dx, dy);
+                                    s.window.request_redraw();
+                                }
+                                s.pinch_prev = Some(PinchState { midpoint: new_mid, distance: new_dist });
+                            }
+                            _ => {}
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        s.touches.remove(&id);
+                        refresh_pinch_snapshot(s);
+                    }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let scroll = match delta {
@@ -204,6 +268,21 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+}
+
+/// Recompute the two-finger reference pinch state from the current touch set.
+/// Call this whenever a touch starts or ends so the *next* `Moved` event has
+/// the correct baseline.
+fn refresh_pinch_snapshot(s: &mut AppState) {
+    s.pinch_prev = if s.touches.len() == 2 {
+        let pts: Vec<(f64, f64)> = s.touches.values().copied().collect();
+        Some(PinchState {
+            midpoint: ((pts[0].0 + pts[1].0) * 0.5, (pts[0].1 + pts[1].1) * 0.5),
+            distance: (pts[0].0 - pts[1].0).hypot(pts[0].1 - pts[1].1),
+        })
+    } else {
+        None
+    };
 }
 
 /// Geometric-mean map pixels per degree near `ll`, used to keep the visible
