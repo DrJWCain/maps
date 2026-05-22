@@ -1,0 +1,517 @@
+//! Single-map viewer. Left-drag to pan, scroll wheel to zoom (centred on cursor).
+
+mod gpu;
+mod tile_cache;
+mod view;
+
+use bytemuck::cast_slice;
+use std::sync::Arc;
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use crate::gpu::{Renderer, TileInstance, ViewUniform};
+use crate::tile_cache::TileCache;
+use crate::view::ViewTransform;
+
+// Cache budget for decoded tiles. Each tile is 64*64*4 = 16 KB on the GPU,
+// so 8192 tiles ≈ 128 MB. Must comfortably exceed (2*MAX_HALF+1)² so the
+// progressive-fill frontier doesn't evict tiles it just loaded.
+const TILE_CACHE_SIZE: usize = 8192;
+
+struct App {
+    qct_path: std::path::PathBuf,
+    initial_at: Option<(f64, f64)>,
+    catalog: Option<catalog::Catalog>,
+    state: Option<AppState>,
+}
+
+struct AppState {
+    window: Arc<Window>,
+    renderer: Renderer,
+    qct: Arc<qct::Qct>,
+    current_path: std::path::PathBuf,
+    catalog: Option<catalog::Catalog>,
+    cache: TileCache,
+    view: ViewTransform,
+    cursor: Option<(f64, f64)>,
+    dragging: bool,
+    last_cursor: Option<(f64, f64)>,
+    last_status_at: Instant,
+}
+
+impl App {
+    fn new(
+        qct_path: std::path::PathBuf,
+        initial_at: Option<(f64, f64)>,
+        catalog: Option<catalog::Catalog>,
+    ) -> Self {
+        Self { qct_path, initial_at, catalog, state: None }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let qct = Arc::new(qct::Qct::open(&self.qct_path).expect("open qct"));
+        let (px_w, px_h) = qct.pixel_dimensions();
+        println!(
+            "loaded {}: {}x{} px, {}x{} tiles",
+            qct.header.long_title, px_w, px_h, qct.header.tile_width, qct.header.tile_height
+        );
+
+        let window_attrs = Window::default_attributes()
+            .with_title(format!("qct-view — {}", qct.header.long_title))
+            .with_inner_size(PhysicalSize::new(1280, 800));
+        let window = Arc::new(event_loop.create_window(window_attrs).expect("create window"));
+        let renderer = pollster::block_on(Renderer::new(window.clone()));
+        let size = window.inner_size();
+        let viewport_w = size.width as f64;
+        let viewport_h = size.height as f64;
+        // For small maps, fit-to-window. For huge maps (where fit-to-window
+        // would try to render hundreds of thousands of tiles), drop to native
+        // 1:1 in the centre so the user can pan/zoom from a sane starting point.
+        let total_tiles =
+            qct.header.tile_width as u64 * qct.header.tile_height as u64;
+        let initial_zoom = if total_tiles <= 4096 {
+            let zoom_fit = (viewport_w / px_w as f64).min(viewport_h / px_h as f64);
+            zoom_fit.max(1.0 / 16.0)
+        } else {
+            1.0
+        };
+        println!(
+            "initial zoom = {initial_zoom:.4}  ({} total tiles, {})",
+            total_tiles,
+            if total_tiles <= 4096 { "fit-to-window" } else { "native 1:1, centred" }
+        );
+        let (cx, cy) = if let Some((lat, lon)) = self.initial_at {
+            let (px, py) = qct.georef.latlon_to_pixel(qct::LatLon { lat, lon });
+            let in_range = px >= 0.0 && py >= 0.0 && px <= px_w as f64 && py <= px_h as f64;
+            if in_range {
+                println!("centering on ({lat}, {lon}) -> pixel ({px:.1}, {py:.1})");
+                (px, py)
+            } else {
+                eprintln!(
+                    "WARN: lat/lon ({lat}, {lon}) maps to pixel ({px:.1}, {py:.1}) which is outside this map ({px_w}x{px_h}); falling back to map centre"
+                );
+                (px_w as f64 * 0.5, px_h as f64 * 0.5)
+            }
+        } else {
+            (px_w as f64 * 0.5, px_h as f64 * 0.5)
+        };
+        let view = ViewTransform::new(cx, cy, initial_zoom, viewport_w, viewport_h);
+        let cache = TileCache::new(
+            qct.clone(),
+            renderer.device.clone(),
+            renderer.queue.clone(),
+            renderer.tile_bind_group_layout.clone(),
+            renderer.sampler.clone(),
+            TILE_CACHE_SIZE,
+        );
+
+        self.state = Some(AppState {
+            window,
+            renderer,
+            qct,
+            current_path: self.qct_path.clone(),
+            catalog: self.catalog.take(),
+            cache,
+            view,
+            cursor: None,
+            dragging: false,
+            last_cursor: None,
+            last_status_at: Instant::now(),
+        });
+        self.state.as_ref().unwrap().window.request_redraw();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(s) = self.state.as_mut() else { return };
+        match event {
+            WindowEvent::CloseRequested
+            | WindowEvent::KeyboardInput {
+                event: KeyEvent { physical_key: PhysicalKey::Code(KeyCode::Escape), state: ElementState::Pressed, .. },
+                ..
+            } => event_loop.exit(),
+            WindowEvent::KeyboardInput {
+                event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, .. },
+                ..
+            } => {
+                // Keyboard zoom (+/-) about screen centre, pan with arrow keys.
+                let centre = (s.view.viewport_w * 0.5, s.view.viewport_h * 0.5);
+                let pan_step = 80.0;
+                match code {
+                    KeyCode::Equal | KeyCode::NumpadAdd => {
+                        s.view.zoom_about((0.25_f64).exp(), centre.0, centre.1);
+                        s.window.request_redraw();
+                    }
+                    KeyCode::Minus | KeyCode::NumpadSubtract => {
+                        s.view.zoom_about((-0.25_f64).exp(), centre.0, centre.1);
+                        s.window.request_redraw();
+                    }
+                    KeyCode::ArrowLeft => { s.view.pan_screen(pan_step, 0.0); s.window.request_redraw(); }
+                    KeyCode::ArrowRight => { s.view.pan_screen(-pan_step, 0.0); s.window.request_redraw(); }
+                    KeyCode::ArrowUp => { s.view.pan_screen(0.0, pan_step); s.window.request_redraw(); }
+                    KeyCode::ArrowDown => { s.view.pan_screen(0.0, -pan_step); s.window.request_redraw(); }
+                    KeyCode::BracketRight => switch_detail(s, 1),
+                    KeyCode::BracketLeft => switch_detail(s, -1),
+                    _ => {}
+                }
+            }
+            WindowEvent::Resized(size) => {
+                s.renderer.resize(size.width, size.height);
+                s.view.viewport_w = size.width as f64;
+                s.view.viewport_h = size.height as f64;
+                s.window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = (position.x, position.y);
+                if s.dragging {
+                    if let Some((lx, ly)) = s.last_cursor {
+                        let dx = pos.0 - lx;
+                        let dy = pos.1 - ly;
+                        s.view.pan_screen(dx, dy);
+                        s.window.request_redraw();
+                    }
+                }
+                s.cursor = Some(pos);
+                s.last_cursor = Some(pos);
+            }
+            WindowEvent::MouseInput { state: btn_state, button: MouseButton::Left, .. } => {
+                s.dragging = btn_state == ElementState::Pressed;
+                s.last_cursor = s.cursor;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 30.0,
+                };
+                let factor = (scroll * 0.15).exp();
+                let anchor = s.cursor.unwrap_or((s.view.viewport_w * 0.5, s.view.viewport_h * 0.5));
+                s.view.zoom_about(factor, anchor.0, anchor.1);
+                s.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                render(s);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Geometric-mean map pixels per degree near `ll`, used to keep the visible
+/// real-world area constant across detail switches. Returns 0.0 if the local
+/// jacobian is degenerate so the caller can skip rescaling.
+fn pixels_per_degree(q: &qct::Qct, ll: qct::LatLon) -> f64 {
+    let eps = 0.001; // ~111 m of latitude; well within polynomial linearity
+    let (x0, y0) = q.georef.latlon_to_pixel(ll);
+    let (x_lat, y_lat) = q.georef.latlon_to_pixel(qct::LatLon { lat: ll.lat + eps, lon: ll.lon });
+    let (x_lon, y_lon) = q.georef.latlon_to_pixel(qct::LatLon { lat: ll.lat, lon: ll.lon + eps });
+    let d_lat = ((x_lat - x0).powi(2) + (y_lat - y0).powi(2)).sqrt() / eps;
+    let d_lon = ((x_lon - x0).powi(2) + (y_lon - y0).powi(2)).sqrt() / eps;
+    (d_lat * d_lon).sqrt()
+}
+
+/// Swap the loaded map for the next sheet in the catalog's detail ladder at the
+/// current view-centre lat/lon. `direction = +1` = smaller-area sheet (more
+/// detail), `-1` = larger-area sheet (less detail). The view's lat/lon centre is
+/// preserved; zoom is kept as-is.
+fn switch_detail(s: &mut AppState, direction: i32) {
+    let Some(catalog) = s.catalog.as_ref() else {
+        eprintln!("no catalog loaded; cannot switch detail level");
+        return;
+    };
+    let centre_ll = s.qct.georef.pixel_to_latlon(s.view.center_x, s.view.center_y);
+    let covering = catalog.find_covering(centre_ll.lat, centre_ll.lon);
+    if covering.is_empty() {
+        eprintln!(
+            "no sheets cover ({:.4}, {:.4})",
+            centre_ll.lat, centre_ll.lon
+        );
+        return;
+    }
+    let current_lc = s.current_path.to_string_lossy().to_lowercase();
+    let current_idx = covering
+        .iter()
+        .position(|e| e.path.to_string_lossy().to_lowercase() == current_lc);
+    let new_idx: i32 = match current_idx {
+        Some(i) => i as i32 + direction,
+        None => {
+            if direction > 0 { 0 } else { covering.len() as i32 - 1 }
+        }
+    };
+    if new_idx < 0 || new_idx >= covering.len() as i32 {
+        eprintln!(
+            "no {} sheet at ({:.4}, {:.4})",
+            if direction > 0 { "more detailed" } else { "less detailed" },
+            centre_ll.lat, centre_ll.lon
+        );
+        return;
+    }
+    let new_path = covering[new_idx as usize].path.clone();
+    let new_title = covering[new_idx as usize].title.clone();
+    println!(
+        "switching to: {} — {}",
+        new_path.display(),
+        new_title
+    );
+    let new_qct = match qct::Qct::open(&new_path) {
+        Ok(q) => Arc::new(q),
+        Err(e) => {
+            eprintln!("open {}: {e}", new_path.display());
+            return;
+        }
+    };
+    // Preserve real-world visible area across the swap. Measure each sheet's
+    // map-pixels-per-degree at the centre and rescale zoom so screen-pixels-per-
+    // degree stays the same. Geometric mean of lat/lon scales handles anisotropy.
+    let old_ppd = pixels_per_degree(&s.qct, centre_ll);
+    let new_ppd = pixels_per_degree(&new_qct, centre_ll);
+    if old_ppd > 0.0 && new_ppd > 0.0 {
+        let old_zoom = s.view.zoom;
+        let requested = old_zoom * old_ppd / new_ppd;
+        s.view.zoom = requested.clamp(1.0 / 256.0, 8.0);
+        println!(
+            "zoom {old_zoom:.4} -> {:.4} (requested {requested:.4}; old_ppd {old_ppd:.0}, new_ppd {new_ppd:.0})",
+            s.view.zoom
+        );
+    }
+
+    let (new_cx, new_cy) = new_qct.georef.latlon_to_pixel(centre_ll);
+    let (px_w, px_h) = new_qct.pixel_dimensions();
+    if new_cx < 0.0 || new_cy < 0.0 || new_cx > px_w as f64 || new_cy > px_h as f64 {
+        eprintln!(
+            "WARN: lat/lon falls outside new sheet bounds ({}x{}); centring on sheet middle",
+            px_w, px_h
+        );
+        s.view.center_x = px_w as f64 * 0.5;
+        s.view.center_y = px_h as f64 * 0.5;
+    } else {
+        s.view.center_x = new_cx;
+        s.view.center_y = new_cy;
+    }
+    s.cache = TileCache::new(
+        new_qct.clone(),
+        s.renderer.device.clone(),
+        s.renderer.queue.clone(),
+        s.renderer.tile_bind_group_layout.clone(),
+        s.renderer.sampler.clone(),
+        TILE_CACHE_SIZE,
+    );
+    s.qct = new_qct;
+    s.current_path = new_path;
+    s.window.set_title(&format!("qct-view — {}", s.qct.header.long_title));
+    s.window.request_redraw();
+}
+
+fn render(s: &mut AppState) {
+    let t0 = Instant::now();
+    s.cache.tick();
+
+    let frame = match s.renderer.surface.get_current_texture() {
+        Ok(f) => f,
+        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            let size = s.window.inner_size();
+            s.renderer.resize(size.width, size.height);
+            return;
+        }
+        Err(e) => {
+            eprintln!("acquire frame: {e}");
+            return;
+        }
+    };
+    let view_tex = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    s.renderer.upload_view(ViewUniform::from_view(&s.view));
+
+    let ((mut tx0, mut ty0), (mut tx1, mut ty1)) = s.view.visible_tile_range(
+        qct::TILE_SIZE as u32,
+        s.qct.header.tile_width,
+        s.qct.header.tile_height,
+        1,
+    );
+
+    // Cap the iteration window. At extreme zoom-out we'd otherwise enumerate
+    // hundreds of thousands of tiles. Until LOD lands in Phase 6, just centre
+    // a 100x100 (=10k tiles) window of work on the view centre.
+    let cx_tile = s.view.center_x / qct::TILE_SIZE as f64;
+    let cy_tile = s.view.center_y / qct::TILE_SIZE as f64;
+    // 2*MAX_HALF+1 candidates per axis. Keep (2*MAX_HALF+1)² < TILE_CACHE_SIZE
+    // so the LRU never evicts a tile inside the current visible iteration window.
+    const MAX_HALF: i32 = 40;
+    if tx1 - tx0 > 2 * MAX_HALF {
+        let c = cx_tile.round() as i32;
+        tx0 = (c - MAX_HALF).max(0);
+        tx1 = (c + MAX_HALF).min(s.qct.header.tile_width as i32 - 1);
+    }
+    if ty1 - ty0 > 2 * MAX_HALF {
+        let c = cy_tile.round() as i32;
+        ty0 = (c - MAX_HALF).max(0);
+        ty1 = (c + MAX_HALF).min(s.qct.header.tile_height as i32 - 1);
+    }
+
+    let mut candidates: Vec<(i32, i32, f64)> = Vec::new();
+    if tx0 <= tx1 && ty0 <= ty1 {
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if tx < 0 || ty < 0 {
+                    continue;
+                }
+                if (tx as u32) >= s.qct.header.tile_width
+                    || (ty as u32) >= s.qct.header.tile_height
+                {
+                    continue;
+                }
+                let dx = tx as f64 + 0.5 - cx_tile;
+                let dy = ty as f64 + 0.5 - cy_tile;
+                candidates.push((tx, ty, dx * dx + dy * dy));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Each tile decode is synchronous on the main thread; keep this small so
+    // the window stays responsive while tiles stream in progressively.
+    const MAX_UPLOADS_PER_FRAME: usize = 8;
+    let mut new_uploads = 0usize;
+    let mut more_to_load = false;
+    let mut instances: Vec<TileInstance> = Vec::new();
+    let mut bind_groups: Vec<Arc<wgpu::BindGroup>> = Vec::new();
+    for (tx, ty, _) in &candidates {
+        let txu = *tx as u32;
+        let tyu = *ty as u32;
+        let bg = if s.cache.contains(txu, tyu) {
+            s.cache.try_get(txu, tyu)
+        } else if new_uploads < MAX_UPLOADS_PER_FRAME {
+            new_uploads += 1;
+            s.cache.get_or_upload(txu, tyu)
+        } else {
+            more_to_load = true;
+            None
+        };
+        if let Some(bg) = bg {
+            instances.push(TileInstance {
+                origin: [(tx * qct::TILE_SIZE as i32) as f32, (ty * qct::TILE_SIZE as i32) as f32],
+                size: [qct::TILE_SIZE as f32, qct::TILE_SIZE as f32],
+            });
+            bind_groups.push(bg);
+        }
+    }
+
+    let instance_buf = if !instances.is_empty() {
+        Some(s.renderer.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile instances"),
+            contents: cast_slice(&instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        }))
+    } else {
+        None
+    };
+
+    let mut encoder = s
+        .renderer
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame encoder") });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tile pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view_tex,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.08, g: 0.08, b: 0.10, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        if let Some(buf) = &instance_buf {
+            pass.set_pipeline(&s.renderer.pipeline);
+            pass.set_bind_group(0, &s.renderer.view_bind_group, &[]);
+            pass.set_vertex_buffer(0, s.renderer.quad_vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, buf.slice(..));
+            for (i, bg) in bind_groups.iter().enumerate() {
+                pass.set_bind_group(1, &**bg, &[]);
+                pass.draw(0..6, (i as u32)..(i as u32 + 1));
+            }
+        }
+    }
+    s.renderer.queue.submit(std::iter::once(encoder.finish()));
+    frame.present();
+
+    if more_to_load {
+        // Schedule another frame to continue progressive loading.
+        s.window.request_redraw();
+    }
+
+    if s.last_status_at.elapsed().as_millis() > 250 {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tiles = instances.len();
+        let cached = s.cache.len();
+        let total = candidates.len();
+        eprint!(
+            "\rzoom={:.4}  drawn={tiles}/{total}  cached={cached}  new={new_uploads}  frame={ms:.1}ms        ",
+            s.view.zoom
+        );
+        s.last_status_at = Instant::now();
+    }
+}
+
+fn main() {
+    // Usage: qct-view <path.qct> [--at LAT,LON]
+    let args: Vec<String> = std::env::args().collect();
+    let path = if args.len() >= 2 {
+        std::path::PathBuf::from(&args[1])
+    } else {
+        std::path::PathBuf::from(r"C:\maps\OS Landranger\OS Landranger - Area 12.qct")
+    };
+    let mut at: Option<(f64, f64)> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--at" && i + 1 < args.len() {
+            let s = &args[i + 1];
+            let parts: Vec<&str> = s.split(',').collect();
+            if parts.len() == 2 {
+                if let (Ok(lat), Ok(lon)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
+                    at = Some((lat, lon));
+                } else {
+                    eprintln!("could not parse --at value {s:?}; expected LAT,LON");
+                }
+            } else {
+                eprintln!("--at expects LAT,LON (got {s:?})");
+            }
+            i += 2;
+        } else {
+            eprintln!("ignoring unknown arg {:?}", args[i]);
+            i += 1;
+        }
+    }
+    // Load the catalog so [ / ] can swap between sheets covering the same point.
+    let catalog_path = std::path::PathBuf::from(r"C:\maps\catalog.json");
+    let catalog = match catalog::Catalog::load_json(&catalog_path) {
+        Ok(c) => {
+            println!("loaded catalog: {} entries", c.entries.len());
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!(
+                "WARN: could not load {} ({e}); [/] detail switching disabled",
+                catalog_path.display()
+            );
+            None
+        }
+    };
+
+    let event_loop = EventLoop::new().expect("event loop");
+    let mut app = App::new(path, at, catalog);
+    event_loop.run_app(&mut app).expect("run");
+}

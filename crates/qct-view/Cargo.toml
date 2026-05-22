@@ -1,0 +1,18 @@
+[package]
+name = "qct-view"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qct-view"
+path = "src/main.rs"
+
+[dependencies]
+qct.workspace = true
+catalog.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true

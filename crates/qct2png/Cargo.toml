@@ -1,0 +1,14 @@
+[package]
+name = "qct2png"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qct2png"
+path = "src/main.rs"
+
+[dependencies]
+qct.workspace = true
+image.workspace = true
