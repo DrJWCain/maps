@@ -61,6 +61,13 @@ struct AppState {
     // Current inertial pan velocity in screen pixels per second, if active.
     pan_velocity: Option<(f64, f64)>,
     last_inertia_tick: Option<Instant>,
+    // Anchor (midpoint + finger separation) captured when the touch count
+    // becomes 2, so the horizontal-swipe detector can measure net motion
+    // from the gesture's start rather than frame to frame.
+    two_finger_start: Option<PinchState>,
+    // Set true once a two-finger swipe has fired its detail switch this
+    // gesture; reset when the count leaves 2 so each fresh pair can fire.
+    two_finger_swipe_fired: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +98,13 @@ const INERTIA_STOP_PX_S: f64 = 8.0;
 // Per-second decay factor (velocity ← velocity * DECAY^dt_seconds). 0.15 ≈
 // a 2-second glide for a typical flick before falling below the stop threshold.
 const INERTIA_DECAY_PER_S: f64 = 0.15;
+// Two-finger horizontal swipe must drag the midpoint this far horizontally
+// (with little vertical motion and little pinch change) before it fires a
+// detail-level switch. Fires once per two-finger gesture.
+const TWO_FINGER_SWIPE_THRESHOLD_PX: f64 = 100.0;
+// Distance between the two fingers may vary by this fraction without
+// disqualifying the swipe — true pinches usually move ≥20% one way or the other.
+const TWO_FINGER_SWIPE_PINCH_TOLERANCE: f64 = 0.18;
 
 impl App {
     fn new(
@@ -182,6 +196,8 @@ impl ApplicationHandler for App {
             pan_samples: Vec::new(),
             pan_velocity: None,
             last_inertia_tick: None,
+            two_finger_start: None,
+            two_finger_swipe_fired: false,
         });
         self.state.as_ref().unwrap().window.request_redraw();
     }
@@ -300,6 +316,22 @@ impl ApplicationHandler for App {
                                     s.window.request_redraw();
                                 }
                                 s.pinch_prev = Some(PinchState { midpoint: new_mid, distance: new_dist });
+                                // Cumulative horizontal swipe relative to the gesture's start.
+                                // Right (positive dx) = more detail, left = less.
+                                if !s.two_finger_swipe_fired {
+                                    if let Some(start) = s.two_finger_start {
+                                        let net_dx = new_mid.0 - start.midpoint.0;
+                                        let net_dy = new_mid.1 - start.midpoint.1;
+                                        let pinch_change = (new_dist / start.distance.max(1.0) - 1.0).abs();
+                                        if net_dx.abs() >= TWO_FINGER_SWIPE_THRESHOLD_PX
+                                            && pinch_change < TWO_FINGER_SWIPE_PINCH_TOLERANCE
+                                            && net_dy.abs() < net_dx.abs() * 0.5
+                                        {
+                                            s.two_finger_swipe_fired = true;
+                                            switch_detail(s, if net_dx > 0.0 { 1 } else { -1 });
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -368,17 +400,24 @@ impl ApplicationHandler for App {
 
 /// Recompute the two-finger reference pinch state from the current touch set.
 /// Call this whenever a touch starts or ends so the *next* `Moved` event has
-/// the correct baseline.
+/// the correct baseline. Also manages the swipe gesture's start anchor and
+/// fired flag.
 fn refresh_pinch_snapshot(s: &mut AppState) {
-    s.pinch_prev = if s.touches.len() == 2 {
+    if s.touches.len() == 2 {
         let pts: Vec<(f64, f64)> = s.touches.values().map(|t| t.last_pos).collect();
-        Some(PinchState {
+        let state = PinchState {
             midpoint: ((pts[0].0 + pts[1].0) * 0.5, (pts[0].1 + pts[1].1) * 0.5),
             distance: (pts[0].0 - pts[1].0).hypot(pts[0].1 - pts[1].1),
-        })
+        };
+        s.pinch_prev = Some(state);
+        if s.two_finger_start.is_none() {
+            s.two_finger_start = Some(state);
+        }
     } else {
-        None
-    };
+        s.pinch_prev = None;
+        s.two_finger_start = None;
+        s.two_finger_swipe_fired = false;
+    }
 }
 
 /// Append a one-finger motion sample and drop anything older than the velocity
