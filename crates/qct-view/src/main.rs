@@ -44,11 +44,30 @@ struct AppState {
     dragging: bool,
     last_cursor: Option<(f64, f64)>,
     last_status_at: Instant,
-    // Active touch finger id -> last known screen position. Drives one-finger
-    // pan and two-finger pinch; ≥3 fingers are ignored. While non-empty, mouse
-    // drag is suppressed so OS-synthesised mouse events don't double-pan.
-    touches: HashMap<u64, (f64, f64)>,
+    // Active touch finger id -> per-finger metadata. Drives one-finger pan,
+    // two-finger pinch (≥3 fingers ignored), double-tap zoom-in, two-finger-tap
+    // zoom-out, and one-finger inertia. While non-empty, mouse drag is
+    // suppressed so OS-synthesised mouse events don't double-pan.
+    touches: HashMap<u64, TouchInfo>,
     pinch_prev: Option<PinchState>,
+    // Highest concurrent finger count during the current gesture (since the
+    // touch set was last empty). Used to recognise two-finger taps.
+    peak_touch_count: usize,
+    // Last completed single-finger tap, for double-tap detection.
+    last_tap: Option<(Instant, (f64, f64))>,
+    // Recent one-finger move samples (≤TOUCH_VELOCITY_WINDOW old). Drives the
+    // velocity computed when the finger lifts.
+    pan_samples: Vec<(Instant, (f64, f64))>,
+    // Current inertial pan velocity in screen pixels per second, if active.
+    pan_velocity: Option<(f64, f64)>,
+    last_inertia_tick: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct TouchInfo {
+    start_pos: (f64, f64),
+    last_pos: (f64, f64),
+    started_at: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +75,22 @@ struct PinchState {
     midpoint: (f64, f64),
     distance: f64,
 }
+
+// Tap and inertia tuning.
+const TAP_MAX_DURATION: std::time::Duration = std::time::Duration::from_millis(250);
+const TAP_MAX_TRAVEL_PX: f64 = 18.0;
+const DOUBLE_TAP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(320);
+const DOUBLE_TAP_RADIUS_PX: f64 = 40.0;
+const TAP_ZOOM_FACTOR: f64 = 2.0;
+// Use only the most recent ~120 ms of motion for the inertial launch velocity.
+const TOUCH_VELOCITY_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
+// Inertia starts only when the finger was actually moving fast at lift-off.
+const INERTIA_MIN_LAUNCH_PX_S: f64 = 250.0;
+// Stop once the residual is slower than the user could perceive as motion.
+const INERTIA_STOP_PX_S: f64 = 8.0;
+// Per-second decay factor (velocity ← velocity * DECAY^dt_seconds). 0.15 ≈
+// a 2-second glide for a typical flick before falling below the stop threshold.
+const INERTIA_DECAY_PER_S: f64 = 0.15;
 
 impl App {
     fn new(
@@ -142,6 +177,11 @@ impl ApplicationHandler for App {
             last_status_at: Instant::now(),
             touches: HashMap::new(),
             pinch_prev: None,
+            peak_touch_count: 0,
+            last_tap: None,
+            pan_samples: Vec::new(),
+            pan_velocity: None,
+            last_inertia_tick: None,
         });
         self.state.as_ref().unwrap().window.request_redraw();
     }
@@ -210,24 +250,42 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Touch(Touch { id, phase, location, .. }) => {
                 let pos = (location.x, location.y);
+                let now = Instant::now();
                 match phase {
                     TouchPhase::Started => {
-                        s.touches.insert(id, pos);
-                        // Cancel any in-flight mouse drag — touch takes over.
+                        // Any new touch cancels in-flight mouse drag and inertia.
                         s.dragging = false;
+                        s.pan_velocity = None;
+                        s.last_inertia_tick = None;
+                        s.touches.insert(id, TouchInfo {
+                            start_pos: pos,
+                            last_pos: pos,
+                            started_at: now,
+                        });
+                        if s.touches.len() > s.peak_touch_count {
+                            s.peak_touch_count = s.touches.len();
+                        }
+                        if s.touches.len() == 1 {
+                            // Fresh one-finger gesture — start collecting samples.
+                            s.pan_samples.clear();
+                            s.pan_samples.push((now, pos));
+                        }
                         refresh_pinch_snapshot(s);
                     }
                     TouchPhase::Moved => {
-                        let Some(prev) = s.touches.insert(id, pos) else { return };
+                        let Some(info) = s.touches.get_mut(&id) else { return };
+                        let prev = info.last_pos;
+                        info.last_pos = pos;
                         match s.touches.len() {
                             1 => {
                                 let dx = pos.0 - prev.0;
                                 let dy = pos.1 - prev.1;
                                 s.view.pan_screen(dx, dy);
+                                push_pan_sample(s, now, pos);
                                 s.window.request_redraw();
                             }
                             2 => {
-                                let pts: Vec<(f64, f64)> = s.touches.values().copied().collect();
+                                let pts: Vec<(f64, f64)> = s.touches.values().map(|t| t.last_pos).collect();
                                 let new_mid = (
                                     (pts[0].0 + pts[1].0) * 0.5,
                                     (pts[0].1 + pts[1].1) * 0.5,
@@ -247,7 +305,45 @@ impl ApplicationHandler for App {
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
-                        s.touches.remove(&id);
+                        let info = s.touches.remove(&id);
+                        let was_last = s.touches.is_empty();
+                        let cancelled = matches!(phase, TouchPhase::Cancelled);
+                        if was_last {
+                            // Full gesture has ended; decide what kind it was.
+                            if !cancelled {
+                                if let Some(info) = info {
+                                    let dur = now - info.started_at;
+                                    let travel = (info.last_pos.0 - info.start_pos.0)
+                                        .hypot(info.last_pos.1 - info.start_pos.1);
+                                    if s.peak_touch_count == 2 && dur <= TAP_MAX_DURATION && travel <= TAP_MAX_TRAVEL_PX {
+                                        // Two-finger tap → zoom out about this finger's start
+                                        // (close to the midpoint when both lifted near-simultaneously).
+                                        s.view.zoom_about(1.0 / TAP_ZOOM_FACTOR, info.start_pos.0, info.start_pos.1);
+                                        s.window.request_redraw();
+                                    } else if s.peak_touch_count == 1 && dur <= TAP_MAX_DURATION && travel <= TAP_MAX_TRAVEL_PX {
+                                        // Single-finger tap — maybe one half of a double-tap.
+                                        let is_double = matches!(
+                                            s.last_tap,
+                                            Some((then, p))
+                                                if now - then <= DOUBLE_TAP_INTERVAL
+                                                    && (info.start_pos.0 - p.0).hypot(info.start_pos.1 - p.1) <= DOUBLE_TAP_RADIUS_PX
+                                        );
+                                        if is_double {
+                                            s.view.zoom_about(TAP_ZOOM_FACTOR, info.start_pos.0, info.start_pos.1);
+                                            s.window.request_redraw();
+                                            s.last_tap = None; // consume — don't trigger triple-tap
+                                        } else {
+                                            s.last_tap = Some((now, info.start_pos));
+                                        }
+                                    } else if s.peak_touch_count == 1 {
+                                        // Real drag — maybe launch inertia.
+                                        maybe_launch_inertia(s, now);
+                                    }
+                                }
+                            }
+                            s.peak_touch_count = 0;
+                            s.pan_samples.clear();
+                        }
                         refresh_pinch_snapshot(s);
                     }
                 }
@@ -275,7 +371,7 @@ impl ApplicationHandler for App {
 /// the correct baseline.
 fn refresh_pinch_snapshot(s: &mut AppState) {
     s.pinch_prev = if s.touches.len() == 2 {
-        let pts: Vec<(f64, f64)> = s.touches.values().copied().collect();
+        let pts: Vec<(f64, f64)> = s.touches.values().map(|t| t.last_pos).collect();
         Some(PinchState {
             midpoint: ((pts[0].0 + pts[1].0) * 0.5, (pts[0].1 + pts[1].1) * 0.5),
             distance: (pts[0].0 - pts[1].0).hypot(pts[0].1 - pts[1].1),
@@ -283,6 +379,66 @@ fn refresh_pinch_snapshot(s: &mut AppState) {
     } else {
         None
     };
+}
+
+/// Append a one-finger motion sample and drop anything older than the velocity
+/// window, so the next launch sees only the recent flick.
+fn push_pan_sample(s: &mut AppState, now: Instant, pos: (f64, f64)) {
+    s.pan_samples.push((now, pos));
+    let cutoff = now - TOUCH_VELOCITY_WINDOW;
+    while s.pan_samples.first().map_or(false, |(t, _)| *t < cutoff) {
+        s.pan_samples.remove(0);
+    }
+}
+
+/// Compute the lift-off velocity from the recent sample window and, if it's
+/// fast enough, kick off the inertial pan.
+fn maybe_launch_inertia(s: &mut AppState, now: Instant) {
+    if s.pan_samples.len() < 2 {
+        return;
+    }
+    let (t0, p0) = s.pan_samples[0];
+    let (t1, p1) = *s.pan_samples.last().unwrap();
+    let dt = (t1 - t0).as_secs_f64();
+    if dt < 0.005 {
+        return;
+    }
+    let vx = (p1.0 - p0.0) / dt;
+    let vy = (p1.1 - p0.1) / dt;
+    if vx.hypot(vy) < INERTIA_MIN_LAUNCH_PX_S {
+        return;
+    }
+    s.pan_velocity = Some((vx, vy));
+    s.last_inertia_tick = Some(now);
+    s.window.request_redraw();
+    let _ = t1; // silence unused warning in case the optimiser folds this out
+}
+
+/// Advance any active inertial pan by the elapsed wall clock. Called from the
+/// render path so it ticks alongside other per-frame work.
+fn tick_inertia(s: &mut AppState) {
+    let Some((vx, vy)) = s.pan_velocity else { return };
+    let now = Instant::now();
+    let last = s.last_inertia_tick.unwrap_or(now);
+    let dt = (now - last).as_secs_f64().max(0.0);
+    s.last_inertia_tick = Some(now);
+
+    let dx = vx * dt;
+    let dy = vy * dt;
+    if dx != 0.0 || dy != 0.0 {
+        s.view.pan_screen(dx, dy);
+    }
+
+    let decay = INERTIA_DECAY_PER_S.powf(dt);
+    let new_vx = vx * decay;
+    let new_vy = vy * decay;
+    if new_vx.hypot(new_vy) < INERTIA_STOP_PX_S {
+        s.pan_velocity = None;
+        s.last_inertia_tick = None;
+    } else {
+        s.pan_velocity = Some((new_vx, new_vy));
+        s.window.request_redraw();
+    }
 }
 
 /// Geometric-mean map pixels per degree near `ll`, used to keep the visible
@@ -392,6 +548,7 @@ fn switch_detail(s: &mut AppState, direction: i32) {
 
 fn render(s: &mut AppState) {
     let t0 = Instant::now();
+    tick_inertia(s);
     s.cache.tick();
 
     let frame = match s.renderer.surface.get_current_texture() {
