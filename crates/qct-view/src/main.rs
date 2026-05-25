@@ -109,6 +109,10 @@ struct AppState {
     // OS Terrain 50 elevation lookup. None if the DEM directory was missing
     // at startup; the P key then logs a warning instead of crashing.
     dem: Option<Arc<dem::Dem>>,
+    // In-window elevation-profile overlay. Some(bind_group) means "show the
+    // chart centred on top of the map this frame". Esc or another P press
+    // clears it.
+    profile_overlay: Option<Arc<wgpu::BindGroup>>,
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +270,7 @@ impl ApplicationHandler for App {
             route_mode: false,
             mouse_press_at: None,
             dem: load_dem(),
+            profile_overlay: None,
         });
         self.state.as_ref().unwrap().window.request_redraw();
     }
@@ -273,11 +278,19 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(s) = self.state.as_mut() else { return };
         match event {
-            WindowEvent::CloseRequested
-            | WindowEvent::KeyboardInput {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput {
                 event: KeyEvent { physical_key: PhysicalKey::Code(KeyCode::Escape), state: ElementState::Pressed, .. },
                 ..
-            } => event_loop.exit(),
+            } => {
+                // Esc dismisses an active profile overlay first, then quits.
+                if s.profile_overlay.is_some() {
+                    s.profile_overlay = None;
+                    s.window.request_redraw();
+                } else {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::KeyboardInput {
                 event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, .. },
                 ..
@@ -334,7 +347,14 @@ impl ApplicationHandler for App {
                         }
                     }
                     KeyCode::KeyP => {
-                        write_route_profile(s);
+                        // Pressing P with the overlay already up dismisses it,
+                        // making P a single-key toggle.
+                        if s.profile_overlay.is_some() {
+                            s.profile_overlay = None;
+                            s.window.request_redraw();
+                        } else {
+                            write_route_profile(s);
+                        }
                     }
                     KeyCode::Digit1 | KeyCode::Numpad1 => set_active_route(s, 0),
                     KeyCode::Digit2 | KeyCode::Numpad2 => set_active_route(s, 1),
@@ -635,7 +655,7 @@ fn sample_route_elevations(route: &Route, dem: &dem::Dem) -> Vec<(f64, Option<f6
 /// Build per-route elevation series for every non-empty route slot, compute
 /// totals, log a one-line summary per route, and write a single PNG that
 /// overlays all the profiles on shared axes.
-fn write_route_profile(s: &AppState) {
+fn write_route_profile(s: &mut AppState) {
     let Some(dem) = s.dem.as_ref() else {
         eprintln!("profile: DEM not loaded; cannot compute elevation");
         return;
@@ -671,11 +691,101 @@ fn write_route_profile(s: &AppState) {
         eprintln!("profile: no eligible routes (need ≥2 waypoints and DEM coverage)");
         return;
     }
-    if let Err(e) = write_profile_png(&series, std::path::Path::new(PROFILE_FILE)) {
+    let img = render_profile_image(&series);
+    if let Err(e) = img.save(std::path::Path::new(PROFILE_FILE)) {
         eprintln!("profile: PNG write failed: {e}");
-        return;
+    } else {
+        println!("profile: wrote {PROFILE_FILE}");
     }
-    println!("profile: wrote {PROFILE_FILE}");
+    // Upload the chart image as a texture and stash the bind group so the
+    // render path picks it up. Esc or another P press will clear it.
+    s.profile_overlay = Some(upload_overlay_texture(s, &img));
+    s.window.request_redraw();
+}
+
+/// Upload an in-memory RGB image as a GPU texture and return the bind group
+/// ready to bind under the overlay pipeline. The texture lifetime is held
+/// transitively via the bind group, so the caller only needs to keep the
+/// returned `Arc<BindGroup>` alive.
+fn upload_overlay_texture(
+    s: &AppState,
+    img: &image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
+) -> Arc<wgpu::BindGroup> {
+    let w = img.width();
+    let h = img.height();
+    // wgpu wants RGBA; pad the RGB buffer with a full-opacity alpha channel.
+    let mut rgba: Vec<u8> = Vec::with_capacity((w * h * 4) as usize);
+    for px in img.pixels() {
+        rgba.push(px[0]);
+        rgba.push(px[1]);
+        rgba.push(px[2]);
+        rgba.push(0xFF);
+    }
+    let texture = s.renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("overlay tex"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    s.renderer.queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = s.renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("overlay bg"),
+        layout: &s.renderer.tile_bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&s.renderer.sampler) },
+        ],
+    });
+    Arc::new(bind_group)
+}
+
+/// NDC vertex positions and UVs for the centred profile-overlay quad sized
+/// to fit ~85% of the smaller window dimension while preserving the chart's
+/// PROFILE_W × PROFILE_H aspect ratio. Recomputed per frame so resizes work.
+fn overlay_quad_vertices(viewport_w: f64, viewport_h: f64) -> [gpu::OverlayVertex; 6] {
+    let max_w = viewport_w * 0.85;
+    let max_h = viewport_h * 0.85;
+    let aspect = PROFILE_W as f64 / PROFILE_H as f64;
+    let mut w_screen = max_w;
+    let mut h_screen = w_screen / aspect;
+    if h_screen > max_h {
+        h_screen = max_h;
+        w_screen = h_screen * aspect;
+    }
+    let x0 = (viewport_w - w_screen) * 0.5;
+    let y0 = (viewport_h - h_screen) * 0.5;
+    let x1 = x0 + w_screen;
+    let y1 = y0 + h_screen;
+    let to_ndc = |sx: f64, sy: f64| -> [f32; 2] {
+        [
+            ((sx / viewport_w) * 2.0 - 1.0) as f32,
+            (1.0 - (sy / viewport_h) * 2.0) as f32,
+        ]
+    };
+    let tl = gpu::OverlayVertex { pos: to_ndc(x0, y0), uv: [0.0, 0.0] };
+    let tr = gpu::OverlayVertex { pos: to_ndc(x1, y0), uv: [1.0, 0.0] };
+    let bl = gpu::OverlayVertex { pos: to_ndc(x0, y1), uv: [0.0, 1.0] };
+    let br = gpu::OverlayVertex { pos: to_ndc(x1, y1), uv: [1.0, 1.0] };
+    [tl, tr, bl, bl, tr, br]
 }
 
 /// One per-route series consumed by the multi-route profile renderer. Slot
@@ -687,15 +797,17 @@ struct RouteSeries {
     ele_max: f64,
 }
 
-/// Render a comparison elevation profile PNG using only the `image` crate
-/// plus a small hand-rolled 5×7 bitmap font for axis tick labels. All series
-/// share one set of axes auto-scaled to encompass every route. Each route is
-/// drawn in its slot colour; a small numbered legend in the top-right of the
-/// chart shows which colour is which.
-fn write_profile_png(series: &[RouteSeries], out: &std::path::Path) -> image::ImageResult<()> {
+/// Width and height of the profile chart image, in pixels.
+const PROFILE_W: u32 = 1200;
+const PROFILE_H: u32 = 400;
+
+/// Render the comparison elevation profile into an in-memory RGB image.
+/// Returned separately so callers can both save to disk and upload to GPU
+/// for the in-window overlay.
+fn render_profile_image(series: &[RouteSeries]) -> image::ImageBuffer<image::Rgb<u8>, Vec<u8>> {
     use image::{ImageBuffer, Rgb};
-    const W: u32 = 1200;
-    const H: u32 = 400;
+    const W: u32 = PROFILE_W;
+    const H: u32 = PROFILE_H;
     const MARGIN_L: i32 = 70;
     const MARGIN_R: i32 = 20;
     const MARGIN_T: i32 = 20;
@@ -811,9 +923,9 @@ fn write_profile_png(series: &[RouteSeries], out: &std::path::Path) -> image::Im
         let label = format!("{}", s.slot + 1);
         draw_text(&mut img, legend_x + 22, row_y - 1, 2, &label, text);
     }
-
-    img.save(out)
+    img
 }
+
 
 /// Snap an arbitrary positive step to the nearest "nice" value of the form
 /// {1, 2, 5} × 10ⁿ. Used to keep axis tick labels on round numbers.
@@ -1307,6 +1419,19 @@ fn render(s: &mut AppState) {
         None
     };
 
+    // Build the overlay quad if the profile is currently shown. Vertex buffer
+    // is allocated outside the render pass so it outlives the borrow.
+    let overlay_buf = if s.profile_overlay.is_some() {
+        let v = overlay_quad_vertices(s.view.viewport_w, s.view.viewport_h);
+        Some(s.renderer.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("overlay quad"),
+            contents: cast_slice(&v),
+            usage: wgpu::BufferUsages::VERTEX,
+        }))
+    } else {
+        None
+    };
+
     let mut encoder = s
         .renderer
         .device
@@ -1341,6 +1466,13 @@ fn render(s: &mut AppState) {
             pass.set_pipeline(&s.renderer.route_pipeline);
             pass.set_vertex_buffer(0, buf.slice(..));
             pass.draw(0..route_verts.len() as u32, 0..1);
+        }
+        // Profile overlay (centred chart image) drawn on top of everything.
+        if let (Some(buf), Some(bg)) = (&overlay_buf, &s.profile_overlay) {
+            pass.set_pipeline(&s.renderer.overlay_pipeline);
+            pass.set_bind_group(0, &**bg, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..6, 0..1);
         }
     }
     s.renderer.queue.submit(std::iter::once(encoder.finish()));

@@ -45,6 +45,13 @@ pub struct RouteVertex {
     pub color: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct OverlayVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+}
+
 pub struct Renderer {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
@@ -59,6 +66,10 @@ pub struct Renderer {
     /// Pipeline for drawing the user-drawn route on top of tiles. Takes
     /// triangle-list NDC vertices and shades a solid colour.
     pub route_pipeline: wgpu::RenderPipeline,
+    /// Pipeline for the in-window image overlay (currently the elevation
+    /// profile popup). Takes NDC triangle-list vertices with per-vertex UVs
+    /// and samples a single texture via the bind group at group 0.
+    pub overlay_pipeline: wgpu::RenderPipeline,
 }
 
 impl Renderer {
@@ -313,6 +324,69 @@ impl Renderer {
             cache: None,
         });
 
+        let tile_bind_group_layout = Arc::new(tile_bind_group_layout);
+        let sampler = Arc::new(sampler);
+
+        // Overlay pipeline — reuses the tile bind group layout (texture + sampler)
+        // since the binding pattern is identical.
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("overlay shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("overlay.wgsl"))),
+        });
+        let overlay_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overlay pipeline layout"),
+            bind_group_layouts: &[&tile_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay pipeline"),
+            layout: Some(&overlay_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<OverlayVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Self {
             device,
             queue,
@@ -321,10 +395,11 @@ impl Renderer {
             pipeline,
             view_uniform_buf,
             view_bind_group,
-            tile_bind_group_layout: Arc::new(tile_bind_group_layout),
+            tile_bind_group_layout,
             quad_vertex_buf,
-            sampler: Arc::new(sampler),
+            sampler,
             route_pipeline,
+            overlay_pipeline,
         }
     }
 
