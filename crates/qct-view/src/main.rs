@@ -31,6 +31,17 @@ const TILE_CACHE_SIZE: usize = 8192;
 // rewritten after every add/undo/clear.
 const ROUTE_FILE: &str = r"C:\maps\current-route.gpx";
 
+// Where the elevation profile PNG goes when the user presses P.
+const PROFILE_FILE: &str = r"C:\maps\current-route-profile.png";
+
+// OS Terrain 50 root directory. Optional; if missing the P key prints a
+// warning and the profile feature stays disabled.
+const DEM_DIR: &str = r"C:\maps\OS Terrain 50";
+
+// Spacing between elevation samples along the route in metres. 25 m gives a
+// smooth profile on the 50 m DEM grid without overwhelming the chart.
+const PROFILE_STEP_M: f64 = 25.0;
+
 struct App {
     qct_path: std::path::PathBuf,
     initial_at: Option<(f64, f64)>,
@@ -81,6 +92,9 @@ struct AppState {
     // For mouse click detection (down + up at the same spot within a short
     // window — distinct from drag-pan).
     mouse_press_at: Option<(Instant, (f64, f64))>,
+    // OS Terrain 50 elevation lookup. None if the DEM directory was missing
+    // at startup; the P key then logs a warning instead of crashing.
+    dem: Option<Arc<dem::Dem>>,
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +247,7 @@ impl ApplicationHandler for App {
             },
             route_mode: false,
             mouse_press_at: None,
+            dem: load_dem(),
         });
         self.state.as_ref().unwrap().window.request_redraw();
     }
@@ -294,6 +309,9 @@ impl ApplicationHandler for App {
                             persist_route(&s.route);
                             s.window.request_redraw();
                         }
+                    }
+                    KeyCode::KeyP => {
+                        write_route_profile(s);
                     }
                     _ => {}
                 }
@@ -513,6 +531,304 @@ fn persist_route(route: &Route) {
     let path = std::path::Path::new(ROUTE_FILE);
     if let Err(e) = route.save_gpx(path) {
         eprintln!("WARN: route save to {ROUTE_FILE} failed: {e}");
+    }
+}
+
+/// Open the DEM directory if it exists. Missing directory and parse failures
+/// are not fatal — the viewer just disables the elevation feature.
+fn load_dem() -> Option<Arc<dem::Dem>> {
+    let path = std::path::Path::new(DEM_DIR);
+    if !path.exists() {
+        eprintln!("DEM: {DEM_DIR} not found — elevation profile disabled");
+        return None;
+    }
+    match dem::Dem::open(path) {
+        Ok(d) => {
+            println!("DEM: indexed {} OS Terrain 50 tiles from {}", d.tile_count(), DEM_DIR);
+            Some(Arc::new(d))
+        }
+        Err(e) => {
+            eprintln!("DEM: failed to open {DEM_DIR}: {e}");
+            None
+        }
+    }
+}
+
+/// Sample elevation along the current route at PROFILE_STEP_M intervals via
+/// haversine-based linear interpolation between consecutive waypoints. Each
+/// sample is `(cumulative_distance_m, optional_elevation_m)`.
+fn sample_route_elevations(route: &Route, dem: &dem::Dem) -> Vec<(f64, Option<f64>)> {
+    let mut samples: Vec<(f64, Option<f64>)> = Vec::new();
+    if route.points.len() < 2 {
+        return samples;
+    }
+    let mut total = 0.0;
+    samples.push((0.0, dem.elevation_m(route.points[0])));
+    for w in route.points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let seg = route::haversine_m(a, b);
+        if seg <= 0.0 {
+            continue;
+        }
+        let mut along = PROFILE_STEP_M;
+        while along < seg {
+            let t = along / seg;
+            let p = qct::LatLon {
+                lat: a.lat + (b.lat - a.lat) * t,
+                lon: a.lon + (b.lon - a.lon) * t,
+            };
+            samples.push((total + along, dem.elevation_m(p)));
+            along += PROFILE_STEP_M;
+        }
+        total += seg;
+        samples.push((total, dem.elevation_m(b)));
+    }
+    samples
+}
+
+/// Sample the route, compute ascent/descent totals, and write a PNG with the
+/// distance-vs-elevation chart. Logs the summary on stdout.
+fn write_route_profile(s: &AppState) {
+    if s.route.points.len() < 2 {
+        eprintln!("profile: need ≥2 waypoints (have {})", s.route.points.len());
+        return;
+    }
+    let Some(dem) = s.dem.as_ref() else {
+        eprintln!("profile: DEM not loaded; cannot compute elevation");
+        return;
+    };
+    let samples = sample_route_elevations(&s.route, dem);
+    let valid: Vec<(f64, f64)> = samples.iter().filter_map(|(d, e)| e.map(|v| (*d, v))).collect();
+    let missing = samples.len() - valid.len();
+    if valid.is_empty() {
+        eprintln!("profile: no DEM data for any sample along the route");
+        return;
+    }
+    // Ascent / descent totals — only across consecutive *valid* samples to
+    // avoid attributing a missing tile's gap to a giant cliff.
+    let mut ascent = 0.0;
+    let mut descent = 0.0;
+    for w in valid.windows(2) {
+        let dz = w[1].1 - w[0].1;
+        if dz > 0.0 { ascent += dz } else { descent -= dz }
+    }
+    let total_km = s.route.total_metres() / 1000.0;
+    let ele_min = valid.iter().map(|(_, e)| *e).fold(f64::INFINITY, f64::min);
+    let ele_max = valid.iter().map(|(_, e)| *e).fold(f64::NEG_INFINITY, f64::max);
+    println!(
+        "profile: {} samples ({} missing)  total {:.3} km  asc {:.0} m  desc {:.0} m  ele {:.0}–{:.0} m",
+        samples.len(), missing, total_km, ascent, descent, ele_min, ele_max
+    );
+    if let Err(e) = write_profile_png(&valid, total_km, ascent, descent, ele_min, ele_max, std::path::Path::new(PROFILE_FILE)) {
+        eprintln!("profile: PNG write failed: {e}");
+        return;
+    }
+    println!("profile: wrote {PROFILE_FILE}");
+}
+
+/// Render an elevation profile PNG using only the `image` crate plus a small
+/// hand-rolled 5×7 bitmap font for axis tick labels. White background, light
+/// grid, dark-blue elevation polyline, "nice round number" ticks chosen so
+/// the chart's gridlines fall on multiples of e.g. 1 km × 100 m. The stdout
+/// summary line still carries the totals; axis labels carry the readouts.
+fn write_profile_png(
+    valid: &[(f64, f64)],
+    _total_km: f64,
+    _ascent: f64,
+    _descent: f64,
+    ele_min: f64,
+    ele_max: f64,
+    out: &std::path::Path,
+) -> image::ImageResult<()> {
+    use image::{ImageBuffer, Rgb};
+    const W: u32 = 1200;
+    const H: u32 = 400;
+    const MARGIN_L: i32 = 70;
+    const MARGIN_R: i32 = 20;
+    const MARGIN_T: i32 = 20;
+    const MARGIN_B: i32 = 45;
+    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(W, H, Rgb([255, 255, 255]));
+    let chart_x0 = MARGIN_L;
+    let chart_y0 = MARGIN_T;
+    let chart_x1 = W as i32 - MARGIN_R;
+    let chart_y1 = H as i32 - MARGIN_B;
+    let chart_w = chart_x1 - chart_x0;
+    let chart_h = chart_y1 - chart_y0;
+
+    let dist_max_m = valid.last().unwrap().0.max(1.0);
+    let span = (ele_max - ele_min).max(1.0);
+    let pad = span * 0.05;
+    let y_min = ele_min - pad;
+    let y_max = ele_max + pad;
+
+    let grid = Rgb([220, 220, 220]);
+    let axis = Rgb([80, 80, 80]);
+    let text = Rgb([60, 60, 60]);
+    let line = Rgb([20, 60, 180]);
+
+    // Pick "nice" tick steps so labels land on round numbers — base step from
+    // the range divided by ~5 target ticks, snapped to {1,2,5}·10ⁿ.
+    let x_step = nice_step(dist_max_m / 5.0);
+    let y_step = nice_step((y_max - y_min) / 5.0);
+    let dist_unit_km = dist_max_m >= 1000.0;
+
+    // Vertical (distance) gridlines + bottom-axis labels.
+    let mut tick = 0.0_f64;
+    while tick <= dist_max_m + 1e-6 {
+        let fx = tick / dist_max_m;
+        let x = chart_x0 + (fx * chart_w as f64).round() as i32;
+        draw_vline(&mut img, x, chart_y0, chart_y1, grid);
+        let label = if dist_unit_km {
+            format!("{:.1}km", tick / 1000.0)
+        } else {
+            format!("{:.0}m", tick)
+        };
+        let text_w = text_width(&label, 2);
+        draw_text(&mut img, x - text_w / 2, chart_y1 + 8, 2, &label, text);
+        tick += x_step;
+    }
+
+    // Horizontal (elevation) gridlines + left-axis labels. Snap the first
+    // tick to a multiple of y_step at or below y_min.
+    let mut tick = (y_min / y_step).floor() * y_step;
+    while tick <= y_max + 1e-6 {
+        if tick >= y_min - 1e-6 {
+            let fy = (tick - y_min) / (y_max - y_min);
+            let y = chart_y1 - (fy * chart_h as f64).round() as i32;
+            draw_hline(&mut img, chart_x0, chart_x1, y, grid);
+            let label = format!("{:.0}m", tick);
+            let text_w = text_width(&label, 2);
+            draw_text(&mut img, chart_x0 - text_w - 6, y - 7, 2, &label, text);
+        }
+        tick += y_step;
+    }
+
+    // Axes drawn on top of the grid so they stand out.
+    draw_vline(&mut img, chart_x0, chart_y0, chart_y1, axis);
+    draw_hline(&mut img, chart_x0, chart_x1, chart_y1, axis);
+
+    // Elevation polyline.
+    let to_px = |d: f64, e: f64| -> (i32, i32) {
+        let fx = d / dist_max_m;
+        let fy = (e - y_min) / (y_max - y_min);
+        let x = chart_x0 + (fx * chart_w as f64).round() as i32;
+        let y = chart_y1 - (fy * chart_h as f64).round() as i32;
+        (x, y)
+    };
+    for w in valid.windows(2) {
+        let (x0, y0) = to_px(w[0].0, w[0].1);
+        let (x1, y1) = to_px(w[1].0, w[1].1);
+        draw_line(&mut img, x0, y0, x1, y1, line);
+    }
+    img.save(out)
+}
+
+/// Snap an arbitrary positive step to the nearest "nice" value of the form
+/// {1, 2, 5} × 10ⁿ. Used to keep axis tick labels on round numbers.
+fn nice_step(raw: f64) -> f64 {
+    if raw <= 0.0 {
+        return 1.0;
+    }
+    let exp = raw.log10().floor();
+    let mantissa = raw / 10f64.powf(exp);
+    let snapped = if mantissa < 1.5 { 1.0 }
+        else if mantissa < 3.5 { 2.0 }
+        else if mantissa < 7.5 { 5.0 }
+        else { 10.0 };
+    snapped * 10f64.powf(exp)
+}
+
+/// 5×7 bitmap glyph data for digits and a handful of letters. Each row is a
+/// `u8` whose low 5 bits are pixel set/clear, MSB = leftmost pixel. Glyphs
+/// not in this table render as blanks (intentional — keeps `draw_text` from
+/// panicking on stray characters).
+fn glyph(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b00100, 0b00100, 0b00100],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '.' => [0, 0, 0, 0, 0, 0, 0b00100],
+        'k' => [0b10000, 0b10000, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010],
+        'm' => [0, 0, 0b11010, 0b10101, 0b10101, 0b10101, 0b10101],
+        '-' => [0, 0, 0, 0b01110, 0, 0, 0],
+        _ => [0; 7],
+    }
+}
+
+/// Total pixel width that `draw_text` will produce for `text` at this scale.
+fn text_width(text: &str, scale: i32) -> i32 {
+    (text.chars().count() as i32) * 6 * scale - scale
+}
+
+/// Draw a string at top-left (x, y), scale = pixels per glyph pixel. Glyphs
+/// are 5 wide × 7 tall, separated by a 1-glyph-pixel column for spacing.
+fn draw_text(
+    img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
+    x: i32,
+    y: i32,
+    scale: i32,
+    text: &str,
+    c: image::Rgb<u8>,
+) {
+    let mut cx = x;
+    for ch in text.chars() {
+        let g = glyph(ch);
+        for (row_idx, row) in g.iter().enumerate() {
+            for col in 0..5i32 {
+                let bit = (row >> (4 - col)) & 1;
+                if bit == 1 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            put_px(img, cx + col * scale + dx, y + row_idx as i32 * scale + dy, c);
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+fn put_px(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, x: i32, y: i32, c: image::Rgb<u8>) {
+    if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+        img.put_pixel(x as u32, y as u32, c);
+    }
+}
+
+fn draw_hline(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, x0: i32, x1: i32, y: i32, c: image::Rgb<u8>) {
+    for x in x0..=x1 {
+        put_px(img, x, y, c);
+    }
+}
+
+fn draw_vline(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, x: i32, y0: i32, y1: i32, c: image::Rgb<u8>) {
+    for y in y0..=y1 {
+        put_px(img, x, y, c);
+    }
+}
+
+/// Bresenham line for the elevation polyline. Renders 1-pixel-wide; thicker
+/// strokes would be nicer but a 1-pixel polyline is plenty readable at this
+/// chart size.
+fn draw_line(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, mut x0: i32, mut y0: i32, x1: i32, y1: i32, c: image::Rgb<u8>) {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        put_px(img, x0, y0, c);
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = 2 * err;
+        if e2 >= dy { err += dy; x0 += sx; }
+        if e2 <= dx { err += dx; y0 += sy; }
     }
 }
 

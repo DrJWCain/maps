@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 qct.workspace = true
 catalog.workspace = true
+dem.workspace = true
+image.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true

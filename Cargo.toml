@@ -6,6 +6,7 @@ members = [
     "crates/catalog",
     "crates/qct-catalog",
     "crates/qct-view",
+    "crates/dem",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 qct = { path = "crates/qct" }
 catalog = { path = "crates/catalog" }
+dem = { path = "crates/dem" }
 thiserror = "1"
 memmap2 = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }

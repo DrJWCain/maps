@@ -348,6 +348,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "dem"
+version = "0.1.0"
+dependencies = [
+ "qct",
+ "thiserror 1.0.69",
+ "walkdir",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1351,6 +1360,8 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "catalog",
+ "dem",
+ "image",
  "pollster",
  "qct",
  "wgpu",
