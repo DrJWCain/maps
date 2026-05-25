@@ -17,10 +17,19 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::gpu::{Renderer, TileInstance, ViewUniform};
-use crate::route::Route;
+use crate::gpu::{Renderer, RouteVertex, TileInstance, ViewUniform};
+use crate::route::{Route, MAX_ROUTES};
 use crate::tile_cache::TileCache;
 use crate::view::ViewTransform;
+
+/// Per-route colour pairs `(active, inactive)`. Indexed by slot. Active is
+/// the full-saturation colour used when the route is currently being edited;
+/// inactive is a paler version so the other routes recede visually.
+const ROUTE_COLORS: [([f32; 3], [f32; 3]); MAX_ROUTES] = [
+    ([0.95, 0.10, 0.10], [1.00, 0.70, 0.70]), // 1 — red
+    ([0.10, 0.30, 0.85], [0.65, 0.75, 0.95]), // 2 — blue
+    ([0.10, 0.55, 0.20], [0.60, 0.85, 0.60]), // 3 — green
+];
 
 // Cache budget for decoded tiles. Each tile is 64*64*4 = 16 KB on the GPU,
 // so 8192 tiles ≈ 128 MB. Must comfortably exceed (2*MAX_HALF+1)² so the
@@ -87,7 +96,12 @@ struct AppState {
     two_finger_swipe_fired: bool,
     // Route drawing — accumulating waypoints in lat/lon so the route follows
     // real geography across detail-level swaps.
-    route: Route,
+    // Up to MAX_ROUTES independent routes; only one is "active" at a time and
+    // receives edits. The others stay visible on the map (paler colour) so the
+    // user can compare them. P writes a comparison PNG covering all non-empty
+    // slots in their respective colours.
+    routes: [Route; MAX_ROUTES],
+    active_route: usize,
     route_mode: bool,
     // For mouse click detection (down + up at the same spot within a short
     // window — distinct from drag-pan).
@@ -225,26 +239,30 @@ impl ApplicationHandler for App {
             last_inertia_tick: None,
             two_finger_start: None,
             two_finger_swipe_fired: false,
-            route: {
+            routes: {
                 let path = std::path::Path::new(ROUTE_FILE);
-                match Route::load_gpx(path) {
-                    Ok(r) => {
-                        if !r.points.is_empty() {
-                            println!(
-                                "loaded route: {} pt, {:.3} km from {}",
-                                r.points.len(),
-                                r.total_metres() / 1000.0,
-                                ROUTE_FILE
-                            );
+                match route::load_gpx(path) {
+                    Ok(rs) => {
+                        for (i, r) in rs.iter().enumerate() {
+                            if !r.points.is_empty() {
+                                println!(
+                                    "loaded route {}: {} pt, {:.3} km from {}",
+                                    i + 1,
+                                    r.points.len(),
+                                    r.total_metres() / 1000.0,
+                                    ROUTE_FILE
+                                );
+                            }
                         }
-                        r
+                        rs
                     }
                     Err(e) => {
                         eprintln!("WARN: could not load {ROUTE_FILE}: {e}; starting fresh");
-                        Route::new()
+                        [Route::new(), Route::new(), Route::new()]
                     }
                 }
             },
+            active_route: 0,
             route_mode: false,
             mouse_press_at: None,
             dem: load_dem(),
@@ -284,35 +302,43 @@ impl ApplicationHandler for App {
                     KeyCode::BracketLeft => switch_detail(s, -1),
                     KeyCode::KeyR => {
                         s.route_mode = !s.route_mode;
+                        let r = &s.routes[s.active_route];
                         println!(
-                            "route mode {} ({} point{})",
+                            "route mode {}  active=route {} ({} pt, {:.3} km)",
                             if s.route_mode { "ON" } else { "OFF" },
-                            s.route.points.len(),
-                            if s.route.points.len() == 1 { "" } else { "s" }
+                            s.active_route + 1,
+                            r.points.len(),
+                            r.total_metres() / 1000.0
                         );
                     }
                     KeyCode::KeyU => {
-                        if let Some(p) = s.route.pop() {
+                        let active = s.active_route;
+                        if let Some(p) = s.routes[active].pop() {
+                            let r = &s.routes[active];
                             println!(
-                                "route: undid point ({:.5}, {:.5}); now {} pt, {:.3} km",
-                                p.lat, p.lon, s.route.points.len(), s.route.total_metres() / 1000.0
+                                "route {}: undid point ({:.5}, {:.5}); now {} pt, {:.3} km",
+                                active + 1, p.lat, p.lon, r.points.len(), r.total_metres() / 1000.0
                             );
-                            persist_route(&s.route);
+                            persist_routes(&s.routes);
                             s.window.request_redraw();
                         }
                     }
                     KeyCode::KeyC => {
-                        if !s.route.points.is_empty() {
-                            let n = s.route.points.len();
-                            s.route.clear();
-                            println!("route: cleared {n} point(s)");
-                            persist_route(&s.route);
+                        let active = s.active_route;
+                        if !s.routes[active].points.is_empty() {
+                            let n = s.routes[active].points.len();
+                            s.routes[active].clear();
+                            println!("route {}: cleared {n} point(s)", active + 1);
+                            persist_routes(&s.routes);
                             s.window.request_redraw();
                         }
                     }
                     KeyCode::KeyP => {
                         write_route_profile(s);
                     }
+                    KeyCode::Digit1 | KeyCode::Numpad1 => set_active_route(s, 0),
+                    KeyCode::Digit2 | KeyCode::Numpad2 => set_active_route(s, 1),
+                    KeyCode::Digit3 | KeyCode::Numpad3 => set_active_route(s, 2),
                     _ => {}
                 }
             }
@@ -504,7 +530,7 @@ impl ApplicationHandler for App {
 }
 
 /// Convert a screen-space tap/click into a lat/lon via the active map's
-/// georef polynomial, append it to the route, and log a short status line.
+/// georef polynomial, append it to the *active* route, and log a status line.
 fn add_route_point_at_screen(s: &mut AppState, screen: (f64, f64)) {
     let (mx, my) = s.view.screen_to_map(screen.0, screen.1);
     let (px_w, px_h) = s.qct.pixel_dimensions();
@@ -513,23 +539,43 @@ fn add_route_point_at_screen(s: &mut AppState, screen: (f64, f64)) {
         return;
     }
     let ll = s.qct.georef.pixel_to_latlon(mx, my);
-    s.route.add(ll);
+    let active = s.active_route;
+    s.routes[active].add(ll);
+    let r = &s.routes[active];
     println!(
-        "route: +pt #{} ({:.5}, {:.5})  total {:.3} km",
-        s.route.points.len(),
+        "route {}: +pt #{} ({:.5}, {:.5})  total {:.3} km",
+        active + 1,
+        r.points.len(),
         ll.lat,
         ll.lon,
-        s.route.total_metres() / 1000.0
+        r.total_metres() / 1000.0
     );
-    persist_route(&s.route);
+    persist_routes(&s.routes);
     s.window.request_redraw();
 }
 
-/// Best-effort GPX write of the current route. Logs failures and continues;
-/// losing autosave to a transient I/O error shouldn't crash the viewer.
-fn persist_route(route: &Route) {
+/// Switch which route receives edits. Status print includes the destination
+/// slot's current waypoint count so the user knows what they're editing.
+fn set_active_route(s: &mut AppState, slot: usize) {
+    if slot >= MAX_ROUTES || s.active_route == slot {
+        return;
+    }
+    s.active_route = slot;
+    let r = &s.routes[slot];
+    println!(
+        "active: route {} ({} pt, {:.3} km)",
+        slot + 1,
+        r.points.len(),
+        r.total_metres() / 1000.0
+    );
+    s.window.request_redraw();
+}
+
+/// Best-effort GPX write of all routes. Logs failures and continues — losing
+/// autosave to a transient I/O error shouldn't crash the viewer.
+fn persist_routes(routes: &[Route; MAX_ROUTES]) {
     let path = std::path::Path::new(ROUTE_FILE);
-    if let Err(e) = route.save_gpx(path) {
+    if let Err(e) = route::save_gpx(routes, path) {
         eprintln!("WARN: route save to {ROUTE_FILE} failed: {e}");
     }
 }
@@ -586,60 +632,67 @@ fn sample_route_elevations(route: &Route, dem: &dem::Dem) -> Vec<(f64, Option<f6
     samples
 }
 
-/// Sample the route, compute ascent/descent totals, and write a PNG with the
-/// distance-vs-elevation chart. Logs the summary on stdout.
+/// Build per-route elevation series for every non-empty route slot, compute
+/// totals, log a one-line summary per route, and write a single PNG that
+/// overlays all the profiles on shared axes.
 fn write_route_profile(s: &AppState) {
-    if s.route.points.len() < 2 {
-        eprintln!("profile: need ≥2 waypoints (have {})", s.route.points.len());
-        return;
-    }
     let Some(dem) = s.dem.as_ref() else {
         eprintln!("profile: DEM not loaded; cannot compute elevation");
         return;
     };
-    let samples = sample_route_elevations(&s.route, dem);
-    let valid: Vec<(f64, f64)> = samples.iter().filter_map(|(d, e)| e.map(|v| (*d, v))).collect();
-    let missing = samples.len() - valid.len();
-    if valid.is_empty() {
-        eprintln!("profile: no DEM data for any sample along the route");
+    let mut series: Vec<RouteSeries> = Vec::new();
+    for (slot, route) in s.routes.iter().enumerate() {
+        if route.points.len() < 2 {
+            continue;
+        }
+        let samples = sample_route_elevations(route, dem);
+        let valid: Vec<(f64, f64)> = samples.iter().filter_map(|(d, e)| e.map(|v| (*d, v))).collect();
+        let missing = samples.len() - valid.len();
+        if valid.is_empty() {
+            eprintln!("profile: route {} has no DEM data — skipping", slot + 1);
+            continue;
+        }
+        let mut ascent = 0.0;
+        let mut descent = 0.0;
+        for w in valid.windows(2) {
+            let dz = w[1].1 - w[0].1;
+            if dz > 0.0 { ascent += dz } else { descent -= dz }
+        }
+        let total_km = route.total_metres() / 1000.0;
+        let ele_min = valid.iter().map(|(_, e)| *e).fold(f64::INFINITY, f64::min);
+        let ele_max = valid.iter().map(|(_, e)| *e).fold(f64::NEG_INFINITY, f64::max);
+        println!(
+            "profile route {}: {} samples ({} missing)  total {:.3} km  asc {:.0} m  desc {:.0} m  ele {:.0}–{:.0} m",
+            slot + 1, samples.len(), missing, total_km, ascent, descent, ele_min, ele_max
+        );
+        series.push(RouteSeries { slot, samples: valid, ele_min, ele_max });
+    }
+    if series.is_empty() {
+        eprintln!("profile: no eligible routes (need ≥2 waypoints and DEM coverage)");
         return;
     }
-    // Ascent / descent totals — only across consecutive *valid* samples to
-    // avoid attributing a missing tile's gap to a giant cliff.
-    let mut ascent = 0.0;
-    let mut descent = 0.0;
-    for w in valid.windows(2) {
-        let dz = w[1].1 - w[0].1;
-        if dz > 0.0 { ascent += dz } else { descent -= dz }
-    }
-    let total_km = s.route.total_metres() / 1000.0;
-    let ele_min = valid.iter().map(|(_, e)| *e).fold(f64::INFINITY, f64::min);
-    let ele_max = valid.iter().map(|(_, e)| *e).fold(f64::NEG_INFINITY, f64::max);
-    println!(
-        "profile: {} samples ({} missing)  total {:.3} km  asc {:.0} m  desc {:.0} m  ele {:.0}–{:.0} m",
-        samples.len(), missing, total_km, ascent, descent, ele_min, ele_max
-    );
-    if let Err(e) = write_profile_png(&valid, total_km, ascent, descent, ele_min, ele_max, std::path::Path::new(PROFILE_FILE)) {
+    if let Err(e) = write_profile_png(&series, std::path::Path::new(PROFILE_FILE)) {
         eprintln!("profile: PNG write failed: {e}");
         return;
     }
     println!("profile: wrote {PROFILE_FILE}");
 }
 
-/// Render an elevation profile PNG using only the `image` crate plus a small
-/// hand-rolled 5×7 bitmap font for axis tick labels. White background, light
-/// grid, dark-blue elevation polyline, "nice round number" ticks chosen so
-/// the chart's gridlines fall on multiples of e.g. 1 km × 100 m. The stdout
-/// summary line still carries the totals; axis labels carry the readouts.
-fn write_profile_png(
-    valid: &[(f64, f64)],
-    _total_km: f64,
-    _ascent: f64,
-    _descent: f64,
+/// One per-route series consumed by the multi-route profile renderer. Slot
+/// determines the colour via ROUTE_COLORS; samples are (distance_m, elevation_m).
+struct RouteSeries {
+    slot: usize,
+    samples: Vec<(f64, f64)>,
     ele_min: f64,
     ele_max: f64,
-    out: &std::path::Path,
-) -> image::ImageResult<()> {
+}
+
+/// Render a comparison elevation profile PNG using only the `image` crate
+/// plus a small hand-rolled 5×7 bitmap font for axis tick labels. All series
+/// share one set of axes auto-scaled to encompass every route. Each route is
+/// drawn in its slot colour; a small numbered legend in the top-right of the
+/// chart shows which colour is which.
+fn write_profile_png(series: &[RouteSeries], out: &std::path::Path) -> image::ImageResult<()> {
     use image::{ImageBuffer, Rgb};
     const W: u32 = 1200;
     const H: u32 = 400;
@@ -655,7 +708,14 @@ fn write_profile_png(
     let chart_w = chart_x1 - chart_x0;
     let chart_h = chart_y1 - chart_y0;
 
-    let dist_max_m = valid.last().unwrap().0.max(1.0);
+    // Shared axes encompass every series.
+    let dist_max_m = series
+        .iter()
+        .map(|s| s.samples.last().map(|x| x.0).unwrap_or(0.0))
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let ele_min = series.iter().map(|s| s.ele_min).fold(f64::INFINITY, f64::min);
+    let ele_max = series.iter().map(|s| s.ele_max).fold(f64::NEG_INFINITY, f64::max);
     let span = (ele_max - ele_min).max(1.0);
     let pad = span * 0.05;
     let y_min = ele_min - pad;
@@ -664,7 +724,6 @@ fn write_profile_png(
     let grid = Rgb([220, 220, 220]);
     let axis = Rgb([80, 80, 80]);
     let text = Rgb([60, 60, 60]);
-    let line = Rgb([20, 60, 180]);
 
     // Pick "nice" tick steps so labels land on round numbers — base step from
     // the range divided by ~5 target ticks, snapped to {1,2,5}·10ⁿ.
@@ -707,7 +766,7 @@ fn write_profile_png(
     draw_vline(&mut img, chart_x0, chart_y0, chart_y1, axis);
     draw_hline(&mut img, chart_x0, chart_x1, chart_y1, axis);
 
-    // Elevation polyline.
+    // Elevation polylines — one per series, in its slot colour.
     let to_px = |d: f64, e: f64| -> (i32, i32) {
         let fx = d / dist_max_m;
         let fy = (e - y_min) / (y_max - y_min);
@@ -715,11 +774,44 @@ fn write_profile_png(
         let y = chart_y1 - (fy * chart_h as f64).round() as i32;
         (x, y)
     };
-    for w in valid.windows(2) {
-        let (x0, y0) = to_px(w[0].0, w[0].1);
-        let (x1, y1) = to_px(w[1].0, w[1].1);
-        draw_line(&mut img, x0, y0, x1, y1, line);
+    for s in series {
+        let (active_color, _) = ROUTE_COLORS[s.slot];
+        let c = Rgb([
+            (active_color[0] * 255.0) as u8,
+            (active_color[1] * 255.0) as u8,
+            (active_color[2] * 255.0) as u8,
+        ]);
+        for w in s.samples.windows(2) {
+            let (x0, y0) = to_px(w[0].0, w[0].1);
+            let (x1, y1) = to_px(w[1].0, w[1].1);
+            draw_line(&mut img, x0, y0, x1, y1, c);
+            // Add a parallel pixel below to bump line thickness to 2 — still
+            // narrow enough to keep the comparison readable when polylines cross.
+            draw_line(&mut img, x0, y0 + 1, x1, y1 + 1, c);
+        }
     }
+
+    // Legend: colored swatch + slot digit, stacked in the top-right corner.
+    let legend_x = chart_x1 - 90;
+    let legend_y = chart_y0 + 6;
+    for (i, s) in series.iter().enumerate() {
+        let (active_color, _) = ROUTE_COLORS[s.slot];
+        let c = Rgb([
+            (active_color[0] * 255.0) as u8,
+            (active_color[1] * 255.0) as u8,
+            (active_color[2] * 255.0) as u8,
+        ]);
+        let row_y = legend_y + (i as i32) * 16;
+        // 16x12 swatch
+        for dy in 0..12 {
+            for dx in 0..16 {
+                put_px(&mut img, legend_x + dx, row_y + dy, c);
+            }
+        }
+        let label = format!("{}", s.slot + 1);
+        draw_text(&mut img, legend_x + 22, row_y - 1, 2, &label, text);
+    }
+
     img.save(out)
 }
 
@@ -832,16 +924,14 @@ fn draw_line(img: &mut image::ImageBuffer<image::Rgb<u8>, Vec<u8>>, mut x0: i32,
     }
 }
 
-/// Build the route's drawable geometry in NDC. Each segment becomes a thick
-/// quad (extruded perpendicular by half the line width) and each waypoint is
-/// a small square marker. Returns one triangle-list vertex buffer.
-fn build_route_geometry(s: &AppState) -> Vec<[f32; 2]> {
+/// Build the drawable geometry for *all* non-empty routes. Each segment is a
+/// quad extruded perpendicular by half the line width; each waypoint is a
+/// small square marker. Per-vertex colour lets one draw call render all three
+/// route slots with their distinct (active/inactive) shades.
+fn build_route_geometry(s: &AppState) -> Vec<RouteVertex> {
     const LINE_HALF_WIDTH_PX: f64 = 3.0;
     const MARKER_HALF_SIZE_PX: f64 = 6.0;
-    let mut out: Vec<[f32; 2]> = Vec::new();
-    if s.route.points.is_empty() {
-        return out;
-    }
+    let mut out: Vec<RouteVertex> = Vec::new();
     let viewport_w = s.view.viewport_w.max(1.0);
     let viewport_h = s.view.viewport_h.max(1.0);
     let screen_to_ndc = |sp: (f64, f64)| -> [f32; 2] {
@@ -850,53 +940,60 @@ fn build_route_geometry(s: &AppState) -> Vec<[f32; 2]> {
             (1.0 - (sp.1 / viewport_h) * 2.0) as f32,
         ]
     };
-    // Project lat/lon -> map pixel via the *current* georef so detail swaps
-    // re-project automatically.
-    let screen_pts: Vec<(f64, f64)> = s
-        .route
-        .points
-        .iter()
-        .map(|ll| {
-            let (mx, my) = s.qct.georef.latlon_to_pixel(*ll);
-            s.view.map_to_screen(mx, my)
-        })
-        .collect();
-    // Thick segments.
-    for w in screen_pts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let dx = b.0 - a.0;
-        let dy = b.1 - a.1;
-        let len = dx.hypot(dy);
-        if len < 1e-6 {
+    let push = |out: &mut Vec<RouteVertex>, sp: (f64, f64), color: [f32; 3]| {
+        out.push(RouteVertex { pos: screen_to_ndc(sp), color });
+    };
+
+    for (slot, route) in s.routes.iter().enumerate() {
+        if route.points.is_empty() {
             continue;
         }
-        let nx = -dy / len * LINE_HALF_WIDTH_PX;
-        let ny = dx / len * LINE_HALF_WIDTH_PX;
-        let a0 = (a.0 + nx, a.1 + ny);
-        let a1 = (a.0 - nx, a.1 - ny);
-        let b0 = (b.0 + nx, b.1 + ny);
-        let b1 = (b.0 - nx, b.1 - ny);
-        // Two triangles: a0 b0 a1, a1 b0 b1
-        out.push(screen_to_ndc(a0));
-        out.push(screen_to_ndc(b0));
-        out.push(screen_to_ndc(a1));
-        out.push(screen_to_ndc(a1));
-        out.push(screen_to_ndc(b0));
-        out.push(screen_to_ndc(b1));
-    }
-    // Marker squares.
-    for p in &screen_pts {
-        let m = MARKER_HALF_SIZE_PX;
-        let tl = (p.0 - m, p.1 - m);
-        let tr = (p.0 + m, p.1 - m);
-        let bl = (p.0 - m, p.1 + m);
-        let br = (p.0 + m, p.1 + m);
-        out.push(screen_to_ndc(tl));
-        out.push(screen_to_ndc(tr));
-        out.push(screen_to_ndc(bl));
-        out.push(screen_to_ndc(bl));
-        out.push(screen_to_ndc(tr));
-        out.push(screen_to_ndc(br));
+        let (active_color, inactive_color) = ROUTE_COLORS[slot];
+        let color = if slot == s.active_route { active_color } else { inactive_color };
+        let screen_pts: Vec<(f64, f64)> = route
+            .points
+            .iter()
+            .map(|ll| {
+                let (mx, my) = s.qct.georef.latlon_to_pixel(*ll);
+                s.view.map_to_screen(mx, my)
+            })
+            .collect();
+        // Thick segments.
+        for w in screen_pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let dx = b.0 - a.0;
+            let dy = b.1 - a.1;
+            let len = dx.hypot(dy);
+            if len < 1e-6 {
+                continue;
+            }
+            let nx = -dy / len * LINE_HALF_WIDTH_PX;
+            let ny = dx / len * LINE_HALF_WIDTH_PX;
+            let a0 = (a.0 + nx, a.1 + ny);
+            let a1 = (a.0 - nx, a.1 - ny);
+            let b0 = (b.0 + nx, b.1 + ny);
+            let b1 = (b.0 - nx, b.1 - ny);
+            push(&mut out, a0, color);
+            push(&mut out, b0, color);
+            push(&mut out, a1, color);
+            push(&mut out, a1, color);
+            push(&mut out, b0, color);
+            push(&mut out, b1, color);
+        }
+        // Marker squares.
+        for p in &screen_pts {
+            let m = MARKER_HALF_SIZE_PX;
+            let tl = (p.0 - m, p.1 - m);
+            let tr = (p.0 + m, p.1 - m);
+            let bl = (p.0 - m, p.1 + m);
+            let br = (p.0 + m, p.1 + m);
+            push(&mut out, tl, color);
+            push(&mut out, tr, color);
+            push(&mut out, bl, color);
+            push(&mut out, bl, color);
+            push(&mut out, tr, color);
+            push(&mut out, br, color);
+        }
     }
     out
 }
@@ -1195,7 +1292,7 @@ fn render(s: &mut AppState) {
 
     // Build route geometry CPU-side (NDC vertices). Allocated outside the
     // render pass so its buffer outlives the borrows the pass holds.
-    let route_verts: Vec<[f32; 2]> = if !s.route.points.is_empty() {
+    let route_verts: Vec<RouteVertex> = if s.routes.iter().any(|r| !r.points.is_empty()) {
         build_route_geometry(s)
     } else {
         Vec::new()

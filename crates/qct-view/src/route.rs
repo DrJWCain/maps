@@ -42,56 +42,117 @@ impl Route {
             .sum()
     }
 
-    /// Write the route to a GPX 1.1 file as a single `<rte>` (planned route)
-    /// element. Overwrites any existing file at `path`. Returns Ok(()) for
-    /// both empty and non-empty routes — an empty file is the right thing to
-    /// reflect a cleared route.
-    pub fn save_gpx(&self, path: &Path) -> io::Result<()> {
-        let mut s = String::with_capacity(64 + 48 * self.points.len());
-        s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        s.push_str(
-            "<gpx version=\"1.1\" creator=\"qct-view\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
-        );
-        if !self.points.is_empty() {
-            s.push_str("  <rte>\n    <name>qct-view route</name>\n");
-            for p in &self.points {
-                s.push_str(&format!(
-                    "    <rtept lat=\"{:.7}\" lon=\"{:.7}\"/>\n",
-                    p.lat, p.lon
-                ));
-            }
-            s.push_str("  </rte>\n");
+}
+
+/// Maximum number of independent routes that can be drawn at once. Picked
+/// small enough that distinct colours and legend entries stay readable.
+pub const MAX_ROUTES: usize = 3;
+
+/// Write a fixed-size array of routes to a single GPX 1.1 file, one `<rte>`
+/// element per non-empty slot, each named "qct-view route N" so a round-trip
+/// load lands them back in the same slots.
+pub fn save_gpx(routes: &[Route; MAX_ROUTES], path: &Path) -> io::Result<()> {
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str(
+        "<gpx version=\"1.1\" creator=\"qct-view\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
+    );
+    for (i, r) in routes.iter().enumerate() {
+        if r.points.is_empty() {
+            continue;
         }
-        s.push_str("</gpx>\n");
-        std::fs::write(path, s)
+        s.push_str(&format!(
+            "  <rte>\n    <name>qct-view route {}</name>\n",
+            i + 1
+        ));
+        for p in &r.points {
+            s.push_str(&format!(
+                "    <rtept lat=\"{:.7}\" lon=\"{:.7}\"/>\n",
+                p.lat, p.lon
+            ));
+        }
+        s.push_str("  </rte>\n");
+    }
+    s.push_str("</gpx>\n");
+    std::fs::write(path, s)
+}
+
+/// Load routes from a GPX file. Accepts multiple `<rte>` elements (one route
+/// per slot, slot index taken from "qct-view route N" in `<name>`) and falls
+/// back to filling unassigned slots in document order. Also accepts standalone
+/// `<trkpt>` tags as a single-route track ingest — useful for GPX exported by
+/// Memory Map, OS Maps, Strava, etc. Missing files return all-empty slots.
+pub fn load_gpx(path: &Path) -> io::Result<[Route; MAX_ROUTES]> {
+    let empty = || [Route::new(), Route::new(), Route::new()];
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty()),
+        Err(e) => return Err(e),
+    };
+    let mut routes = empty();
+    let mut next_unassigned = 0usize;
+
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("<rte>") {
+        let chunk_start = cursor + rel + "<rte>".len();
+        let Some(end_rel) = text[chunk_start..].find("</rte>") else { break };
+        let chunk = &text[chunk_start..chunk_start + end_rel];
+        cursor = chunk_start + end_rel + "</rte>".len();
+
+        let slot = parse_route_slot_from_name(chunk).unwrap_or_else(|| {
+            while next_unassigned < MAX_ROUTES && !routes[next_unassigned].points.is_empty() {
+                next_unassigned += 1;
+            }
+            next_unassigned.min(MAX_ROUTES - 1)
+        });
+        if slot >= MAX_ROUTES {
+            continue;
+        }
+        let points = extract_points(chunk, "<rtept ");
+        routes[slot].points = points;
+        if Some(slot) == None {
+            // not used — silences clippy
+        }
     }
 
-    /// Load a route from a GPX file. Accepts `<rtept>` and `<trkpt>` tags;
-    /// elevation is ignored at this stage. Missing files return an empty route
-    /// (Ok) rather than an error so first-run is silent.
-    pub fn load_gpx(path: &Path) -> io::Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
-            Err(e) => return Err(e),
-        };
-        let mut points = Vec::new();
-        for tag in ["<rtept ", "<trkpt "] {
-            let mut cursor = 0usize;
-            while let Some(rel) = text[cursor..].find(tag) {
-                let tag_start = cursor + rel + tag.len();
-                let Some(end_rel) = text[tag_start..].find('>') else { break };
-                let tag_body = &text[tag_start..tag_start + end_rel];
-                let lat = extract_attr(tag_body, "lat");
-                let lon = extract_attr(tag_body, "lon");
-                if let (Some(lat), Some(lon)) = (lat, lon) {
-                    points.push(LatLon { lat, lon });
-                }
-                cursor = tag_start + end_rel + 1;
-            }
-        }
-        Ok(Self { points })
+    // Track ingest fallback: any <trkpt> outside an <rte> element rolls into
+    // the first empty slot (or appends to slot 0 if everything's taken).
+    let track_points = extract_points(&text, "<trkpt ");
+    if !track_points.is_empty() && !routes.iter().any(|r| r.points == track_points) {
+        let slot = routes.iter().position(|r| r.points.is_empty()).unwrap_or(0);
+        routes[slot].points = track_points;
     }
+    Ok(routes)
+}
+
+fn parse_route_slot_from_name(chunk: &str) -> Option<usize> {
+    let name_idx = chunk.find("<name>")?;
+    let name_start = name_idx + "<name>".len();
+    let name_end_rel = chunk[name_start..].find("</name>")?;
+    let name = chunk[name_start..name_start + name_end_rel].trim();
+    let n: usize = name.strip_prefix("qct-view route ")?.parse().ok()?;
+    if (1..=MAX_ROUTES).contains(&n) {
+        Some(n - 1)
+    } else {
+        None
+    }
+}
+
+fn extract_points(text: &str, tag: &str) -> Vec<LatLon> {
+    let mut points = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find(tag) {
+        let tag_start = cursor + rel + tag.len();
+        let Some(end_rel) = text[tag_start..].find('>') else { break };
+        let tag_body = &text[tag_start..tag_start + end_rel];
+        let lat = extract_attr(tag_body, "lat");
+        let lon = extract_attr(tag_body, "lon");
+        if let (Some(lat), Some(lon)) = (lat, lon) {
+            points.push(LatLon { lat, lon });
+        }
+        cursor = tag_start + end_rel + 1;
+    }
+    points
 }
 
 /// Pull `attr="value"` out of a tag body and parse the value as `f64`.
