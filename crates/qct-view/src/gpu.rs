@@ -49,6 +49,9 @@ pub struct Renderer {
     pub tile_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     pub quad_vertex_buf: wgpu::Buffer,
     pub sampler: Arc<wgpu::Sampler>,
+    /// Pipeline for drawing the user-drawn route on top of tiles. Takes
+    /// triangle-list NDC vertices and shades a solid colour.
+    pub route_pipeline: wgpu::RenderPipeline,
 }
 
 impl Renderer {
@@ -245,6 +248,57 @@ impl Renderer {
             cache: None,
         });
 
+        let route_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("route shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("route.wgsl"))),
+        });
+        let route_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("route pipeline layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let route_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("route pipeline"),
+            layout: Some(&route_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &route_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &route_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Self {
             device,
             queue,
@@ -256,6 +310,7 @@ impl Renderer {
             tile_bind_group_layout: Arc::new(tile_bind_group_layout),
             quad_vertex_buf,
             sampler: Arc::new(sampler),
+            route_pipeline,
         }
     }
 

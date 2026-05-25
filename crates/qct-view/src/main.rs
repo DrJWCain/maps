@@ -1,6 +1,7 @@
 //! Single-map viewer. Left-drag to pan, scroll wheel to zoom (centred on cursor).
 
 mod gpu;
+mod route;
 mod tile_cache;
 mod view;
 
@@ -17,6 +18,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::gpu::{Renderer, TileInstance, ViewUniform};
+use crate::route::Route;
 use crate::tile_cache::TileCache;
 use crate::view::ViewTransform;
 
@@ -24,6 +26,10 @@ use crate::view::ViewTransform;
 // so 8192 tiles ≈ 128 MB. Must comfortably exceed (2*MAX_HALF+1)² so the
 // progressive-fill frontier doesn't evict tiles it just loaded.
 const TILE_CACHE_SIZE: usize = 8192;
+
+// Where the current route auto-saves to (GPX 1.1). Loaded once at startup,
+// rewritten after every add/undo/clear.
+const ROUTE_FILE: &str = r"C:\maps\current-route.gpx";
 
 struct App {
     qct_path: std::path::PathBuf,
@@ -68,6 +74,13 @@ struct AppState {
     // Set true once a two-finger swipe has fired its detail switch this
     // gesture; reset when the count leaves 2 so each fresh pair can fire.
     two_finger_swipe_fired: bool,
+    // Route drawing — accumulating waypoints in lat/lon so the route follows
+    // real geography across detail-level swaps.
+    route: Route,
+    route_mode: bool,
+    // For mouse click detection (down + up at the same spot within a short
+    // window — distinct from drag-pan).
+    mouse_press_at: Option<(Instant, (f64, f64))>,
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +211,28 @@ impl ApplicationHandler for App {
             last_inertia_tick: None,
             two_finger_start: None,
             two_finger_swipe_fired: false,
+            route: {
+                let path = std::path::Path::new(ROUTE_FILE);
+                match Route::load_gpx(path) {
+                    Ok(r) => {
+                        if !r.points.is_empty() {
+                            println!(
+                                "loaded route: {} pt, {:.3} km from {}",
+                                r.points.len(),
+                                r.total_metres() / 1000.0,
+                                ROUTE_FILE
+                            );
+                        }
+                        r
+                    }
+                    Err(e) => {
+                        eprintln!("WARN: could not load {ROUTE_FILE}: {e}; starting fresh");
+                        Route::new()
+                    }
+                }
+            },
+            route_mode: false,
+            mouse_press_at: None,
         });
         self.state.as_ref().unwrap().window.request_redraw();
     }
@@ -232,6 +267,34 @@ impl ApplicationHandler for App {
                     KeyCode::ArrowDown => { s.view.pan_screen(0.0, -pan_step); s.window.request_redraw(); }
                     KeyCode::BracketRight => switch_detail(s, 1),
                     KeyCode::BracketLeft => switch_detail(s, -1),
+                    KeyCode::KeyR => {
+                        s.route_mode = !s.route_mode;
+                        println!(
+                            "route mode {} ({} point{})",
+                            if s.route_mode { "ON" } else { "OFF" },
+                            s.route.points.len(),
+                            if s.route.points.len() == 1 { "" } else { "s" }
+                        );
+                    }
+                    KeyCode::KeyU => {
+                        if let Some(p) = s.route.pop() {
+                            println!(
+                                "route: undid point ({:.5}, {:.5}); now {} pt, {:.3} km",
+                                p.lat, p.lon, s.route.points.len(), s.route.total_metres() / 1000.0
+                            );
+                            persist_route(&s.route);
+                            s.window.request_redraw();
+                        }
+                    }
+                    KeyCode::KeyC => {
+                        if !s.route.points.is_empty() {
+                            let n = s.route.points.len();
+                            s.route.clear();
+                            println!("route: cleared {n} point(s)");
+                            persist_route(&s.route);
+                            s.window.request_redraw();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -261,8 +324,26 @@ impl ApplicationHandler for App {
                     // Touch-derived mouse event; the Touch handler is driving the gesture.
                     return;
                 }
-                s.dragging = btn_state == ElementState::Pressed;
-                s.last_cursor = s.cursor;
+                match btn_state {
+                    ElementState::Pressed => {
+                        s.dragging = true;
+                        s.last_cursor = s.cursor;
+                        s.mouse_press_at = s.cursor.map(|p| (Instant::now(), p));
+                    }
+                    ElementState::Released => {
+                        s.dragging = false;
+                        // If the button went up at roughly the same spot it went
+                        // down, treat it as a click — used to add route waypoints.
+                        if let (Some((then, press_pos)), Some(cur)) = (s.mouse_press_at, s.cursor) {
+                            let dur = Instant::now() - then;
+                            let travel = (cur.0 - press_pos.0).hypot(cur.1 - press_pos.1);
+                            if dur <= TAP_MAX_DURATION && travel <= TAP_MAX_TRAVEL_PX && s.route_mode {
+                                add_route_point_at_screen(s, press_pos);
+                            }
+                        }
+                        s.mouse_press_at = None;
+                    }
+                }
             }
             WindowEvent::Touch(Touch { id, phase, location, .. }) => {
                 let pos = (location.x, location.y);
@@ -353,19 +434,25 @@ impl ApplicationHandler for App {
                                         s.view.zoom_about(1.0 / TAP_ZOOM_FACTOR, info.start_pos.0, info.start_pos.1);
                                         s.window.request_redraw();
                                     } else if s.peak_touch_count == 1 && dur <= TAP_MAX_DURATION && travel <= TAP_MAX_TRAVEL_PX {
-                                        // Single-finger tap — maybe one half of a double-tap.
-                                        let is_double = matches!(
-                                            s.last_tap,
-                                            Some((then, p))
-                                                if now - then <= DOUBLE_TAP_INTERVAL
-                                                    && (info.start_pos.0 - p.0).hypot(info.start_pos.1 - p.1) <= DOUBLE_TAP_RADIUS_PX
-                                        );
-                                        if is_double {
-                                            s.view.zoom_about(TAP_ZOOM_FACTOR, info.start_pos.0, info.start_pos.1);
-                                            s.window.request_redraw();
-                                            s.last_tap = None; // consume — don't trigger triple-tap
+                                        // Single-finger tap — in route mode it adds a waypoint;
+                                        // otherwise it primes / completes a double-tap zoom.
+                                        if s.route_mode {
+                                            add_route_point_at_screen(s, info.start_pos);
+                                            s.last_tap = None;
                                         } else {
-                                            s.last_tap = Some((now, info.start_pos));
+                                            let is_double = matches!(
+                                                s.last_tap,
+                                                Some((then, p))
+                                                    if now - then <= DOUBLE_TAP_INTERVAL
+                                                        && (info.start_pos.0 - p.0).hypot(info.start_pos.1 - p.1) <= DOUBLE_TAP_RADIUS_PX
+                                            );
+                                            if is_double {
+                                                s.view.zoom_about(TAP_ZOOM_FACTOR, info.start_pos.0, info.start_pos.1);
+                                                s.window.request_redraw();
+                                                s.last_tap = None;
+                                            } else {
+                                                s.last_tap = Some((now, info.start_pos));
+                                            }
                                         }
                                     } else if s.peak_touch_count == 1 {
                                         // Real drag — maybe launch inertia.
@@ -396,6 +483,106 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+}
+
+/// Convert a screen-space tap/click into a lat/lon via the active map's
+/// georef polynomial, append it to the route, and log a short status line.
+fn add_route_point_at_screen(s: &mut AppState, screen: (f64, f64)) {
+    let (mx, my) = s.view.screen_to_map(screen.0, screen.1);
+    let (px_w, px_h) = s.qct.pixel_dimensions();
+    if mx < 0.0 || my < 0.0 || mx > px_w as f64 || my > px_h as f64 {
+        eprintln!("route: tap outside the current sheet's pixel extent; ignored");
+        return;
+    }
+    let ll = s.qct.georef.pixel_to_latlon(mx, my);
+    s.route.add(ll);
+    println!(
+        "route: +pt #{} ({:.5}, {:.5})  total {:.3} km",
+        s.route.points.len(),
+        ll.lat,
+        ll.lon,
+        s.route.total_metres() / 1000.0
+    );
+    persist_route(&s.route);
+    s.window.request_redraw();
+}
+
+/// Best-effort GPX write of the current route. Logs failures and continues;
+/// losing autosave to a transient I/O error shouldn't crash the viewer.
+fn persist_route(route: &Route) {
+    let path = std::path::Path::new(ROUTE_FILE);
+    if let Err(e) = route.save_gpx(path) {
+        eprintln!("WARN: route save to {ROUTE_FILE} failed: {e}");
+    }
+}
+
+/// Build the route's drawable geometry in NDC. Each segment becomes a thick
+/// quad (extruded perpendicular by half the line width) and each waypoint is
+/// a small square marker. Returns one triangle-list vertex buffer.
+fn build_route_geometry(s: &AppState) -> Vec<[f32; 2]> {
+    const LINE_HALF_WIDTH_PX: f64 = 3.0;
+    const MARKER_HALF_SIZE_PX: f64 = 6.0;
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    if s.route.points.is_empty() {
+        return out;
+    }
+    let viewport_w = s.view.viewport_w.max(1.0);
+    let viewport_h = s.view.viewport_h.max(1.0);
+    let screen_to_ndc = |sp: (f64, f64)| -> [f32; 2] {
+        [
+            ((sp.0 / viewport_w) * 2.0 - 1.0) as f32,
+            (1.0 - (sp.1 / viewport_h) * 2.0) as f32,
+        ]
+    };
+    // Project lat/lon -> map pixel via the *current* georef so detail swaps
+    // re-project automatically.
+    let screen_pts: Vec<(f64, f64)> = s
+        .route
+        .points
+        .iter()
+        .map(|ll| {
+            let (mx, my) = s.qct.georef.latlon_to_pixel(*ll);
+            s.view.map_to_screen(mx, my)
+        })
+        .collect();
+    // Thick segments.
+    for w in screen_pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            continue;
+        }
+        let nx = -dy / len * LINE_HALF_WIDTH_PX;
+        let ny = dx / len * LINE_HALF_WIDTH_PX;
+        let a0 = (a.0 + nx, a.1 + ny);
+        let a1 = (a.0 - nx, a.1 - ny);
+        let b0 = (b.0 + nx, b.1 + ny);
+        let b1 = (b.0 - nx, b.1 - ny);
+        // Two triangles: a0 b0 a1, a1 b0 b1
+        out.push(screen_to_ndc(a0));
+        out.push(screen_to_ndc(b0));
+        out.push(screen_to_ndc(a1));
+        out.push(screen_to_ndc(a1));
+        out.push(screen_to_ndc(b0));
+        out.push(screen_to_ndc(b1));
+    }
+    // Marker squares.
+    for p in &screen_pts {
+        let m = MARKER_HALF_SIZE_PX;
+        let tl = (p.0 - m, p.1 - m);
+        let tr = (p.0 + m, p.1 - m);
+        let bl = (p.0 - m, p.1 + m);
+        let br = (p.0 + m, p.1 + m);
+        out.push(screen_to_ndc(tl));
+        out.push(screen_to_ndc(tr));
+        out.push(screen_to_ndc(bl));
+        out.push(screen_to_ndc(bl));
+        out.push(screen_to_ndc(tr));
+        out.push(screen_to_ndc(br));
+    }
+    out
 }
 
 /// Recompute the two-finger reference pinch state from the current touch set.
@@ -690,6 +877,23 @@ fn render(s: &mut AppState) {
         None
     };
 
+    // Build route geometry CPU-side (NDC vertices). Allocated outside the
+    // render pass so its buffer outlives the borrows the pass holds.
+    let route_verts: Vec<[f32; 2]> = if !s.route.points.is_empty() {
+        build_route_geometry(s)
+    } else {
+        Vec::new()
+    };
+    let route_buf = if !route_verts.is_empty() {
+        Some(s.renderer.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("route verts"),
+            contents: cast_slice(&route_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        }))
+    } else {
+        None
+    };
+
     let mut encoder = s
         .renderer
         .device
@@ -718,6 +922,12 @@ fn render(s: &mut AppState) {
                 pass.set_bind_group(1, &**bg, &[]);
                 pass.draw(0..6, (i as u32)..(i as u32 + 1));
             }
+        }
+        // Route overlay (red polyline + waypoint markers) drawn on top of tiles.
+        if let Some(buf) = &route_buf {
+            pass.set_pipeline(&s.renderer.route_pipeline);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            pass.draw(0..route_verts.len() as u32, 0..1);
         }
     }
     s.renderer.queue.submit(std::iter::once(encoder.finish()));
