@@ -1,0 +1,11 @@
+[package]
+name = "sensor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Pure std: an NMEA-0183 parser and a background UDP listener. No awareness of
+# the map, the renderer, or qct — it speaks only `Fix`. Keeps the phone-sensor
+# ingest reusable and the "decoder/renderer separation" rule intact.
+[dependencies]

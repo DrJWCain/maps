@@ -51,11 +51,21 @@ const DEM_DIR: &str = r"C:\maps\OS Terrain 50";
 // smooth profile on the 50 m DEM grid without overwhelming the chart.
 const PROFILE_STEP_M: f64 = 25.0;
 
+/// Events injected into the winit loop from outside the windowing system.
+/// Currently only GPS fixes, delivered from the `sensor` UDP thread via an
+/// `EventLoopProxy`.
+enum UserEvent {
+    Gps(sensor::Fix),
+}
+
 struct App {
     qct_path: std::path::PathBuf,
     initial_at: Option<(f64, f64)>,
     catalog: Option<catalog::Catalog>,
     state: Option<AppState>,
+    // A fix that arrived before the window/state existed; applied once
+    // `resumed` has built the `AppState`.
+    pending_fix: Option<sensor::Fix>,
 }
 
 struct AppState {
@@ -113,6 +123,19 @@ struct AppState {
     // chart centred on top of the map this frame". Esc or another P press
     // clears it.
     profile_overlay: Option<Arc<wgpu::BindGroup>>,
+    // GPS follow: when true, each incoming fix recentres the view on the user's
+    // position. Toggled with `G` so the user can pan freely without the map
+    // snapping back. Starts on so the first fix takes the view straight there.
+    follow: bool,
+    // Most recent fix received, kept so toggling follow back on can re-centre
+    // immediately without waiting for the next datagram.
+    last_fix: Option<sensor::Fix>,
+    // True once we've warned that a fix is off every catalogued sheet; reset on
+    // the next on-sheet fix so the warning prints once per off-grid stretch.
+    off_grid_warned: bool,
+    // Throttle for the per-fix status print (fixes can arrive several times a
+    // second; one log line per second is plenty).
+    last_gps_log: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -157,11 +180,36 @@ impl App {
         initial_at: Option<(f64, f64)>,
         catalog: Option<catalog::Catalog>,
     ) -> Self {
-        Self { qct_path, initial_at, catalog, state: None }
+        Self { qct_path, initial_at, catalog, state: None, pending_fix: None }
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
+    /// A GPS fix arrived from the UDP listener. Stash it and, if following,
+    /// recentre. If the window isn't up yet, hold it as `pending_fix`.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        let UserEvent::Gps(fix) = event;
+        match self.state.as_mut() {
+            Some(s) => {
+                s.last_fix = Some(fix);
+                if s.last_gps_log.elapsed().as_millis() > 1000 {
+                    println!(
+                        "gps: ({:.5}, {:.5})  alt {}  sats {}",
+                        fix.lat,
+                        fix.lon,
+                        fix.alt_m.map(|a| format!("{a:.0}m")).unwrap_or_else(|| "—".into()),
+                        fix.sats.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+                    );
+                    s.last_gps_log = Instant::now();
+                }
+                if s.follow {
+                    center_on_fix(s, fix);
+                }
+            }
+            None => self.pending_fix = Some(fix),
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
             return;
@@ -271,7 +319,20 @@ impl ApplicationHandler for App {
             mouse_press_at: None,
             dem: load_dem(),
             profile_overlay: None,
+            follow: true,
+            last_fix: None,
+            off_grid_warned: false,
+            last_gps_log: Instant::now(),
         });
+        // A fix may have arrived during GPU/window init; apply it now so the
+        // map opens already centred on the user (unless --at pinned the view).
+        if let Some(fix) = self.pending_fix.take() {
+            let s = self.state.as_mut().unwrap();
+            s.last_fix = Some(fix);
+            if s.follow && self.initial_at.is_none() {
+                center_on_fix(s, fix);
+            }
+        }
         self.state.as_ref().unwrap().window.request_redraw();
     }
 
@@ -354,6 +415,19 @@ impl ApplicationHandler for App {
                             s.window.request_redraw();
                         } else {
                             write_route_profile(s);
+                        }
+                    }
+                    KeyCode::KeyG => {
+                        s.follow = !s.follow;
+                        println!(
+                            "gps follow {}{}",
+                            if s.follow { "ON" } else { "OFF" },
+                            if s.follow && s.last_fix.is_none() { " (waiting for first fix)" } else { "" }
+                        );
+                        if s.follow {
+                            if let Some(fix) = s.last_fix {
+                                center_on_fix(s, fix);
+                            }
                         }
                     }
                     KeyCode::Digit1 | KeyCode::Numpad1 => set_active_route(s, 0),
@@ -572,6 +646,115 @@ fn add_route_point_at_screen(s: &mut AppState, screen: (f64, f64)) {
     );
     persist_routes(&s.routes);
     s.window.request_redraw();
+}
+
+/// Recentre the view on a GPS fix. If the fix lands inside the current sheet we
+/// just move the view centre. If it falls outside, we hop to a catalog sheet
+/// that covers it — preferring the same scale as the sheet already loaded so
+/// following GPS doesn't jolt between 1:50k and 1:25k — and centre there.
+fn center_on_fix(s: &mut AppState, fix: sensor::Fix) {
+    let ll = qct::LatLon { lat: fix.lat, lon: fix.lon };
+    let (px, py) = s.qct.georef.latlon_to_pixel(ll);
+    let (px_w, px_h) = s.qct.pixel_dimensions();
+    if px >= 0.0 && py >= 0.0 && px <= px_w as f64 && py <= px_h as f64 {
+        s.view.center_x = px;
+        s.view.center_y = py;
+        s.off_grid_warned = false;
+        s.window.request_redraw();
+        return;
+    }
+
+    // Off the current sheet — build an ordered list of covering candidates and
+    // try each. The catalog bbox is axis-aligned in lat/lon while OS sheets are
+    // grid-rectangular, so a bbox hit can be a false positive (the point lands
+    // in a neighbour's bbox but outside its pixels). load_sheet_and_center does
+    // the real pixel-bounds test, so we fall through to the next candidate until
+    // one genuinely contains the fix. Resolve to owned paths first to end the
+    // immutable catalog borrow before the mutable load.
+    let candidates: Vec<std::path::PathBuf> = {
+        let Some(cat) = s.catalog.as_ref() else {
+            eprintln!(
+                "gps: fix ({:.5}, {:.5}) is off the current sheet and no catalog is loaded",
+                fix.lat, fix.lon
+            );
+            return;
+        };
+        let covering = cat.find_covering(fix.lat, fix.lon);
+        if covering.is_empty() {
+            warn_off_grid(s, fix);
+            return;
+        }
+        let cur_scale = s.qct.header.scale.as_str();
+        // Same-scale Map sheets first (smallest-area first within each group),
+        // then other Map sheets, then anything else.
+        let mut ordered: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_group = |pred: &dyn Fn(&&catalog::MapEntry) -> bool| {
+            for e in covering.iter().filter(|e| pred(e)) {
+                if e.path != s.current_path && !ordered.contains(&e.path) {
+                    ordered.push(e.path.clone());
+                }
+            }
+        };
+        push_group(&|e| e.kind == "Map" && e.scale == cur_scale);
+        push_group(&|e| e.kind == "Map");
+        push_group(&|_| true);
+        ordered
+    };
+
+    for path in candidates {
+        if load_sheet_and_center(s, path.clone(), ll) {
+            println!("gps: following onto {} — {}", path.display(), s.qct.header.long_title);
+            s.off_grid_warned = false;
+            return;
+        }
+    }
+    warn_off_grid(s, fix);
+}
+
+/// Print the "no sheet actually covers this fix" warning at most once per
+/// off-grid stretch, so a stationary off-map position doesn't spam the console.
+fn warn_off_grid(s: &mut AppState, fix: sensor::Fix) {
+    if !s.off_grid_warned {
+        eprintln!(
+            "gps: no sheet's pixels contain ({:.5}, {:.5}) — staying put (press [ / ] to browse)",
+            fix.lat, fix.lon
+        );
+        s.off_grid_warned = true;
+    }
+}
+
+/// Load a new sheet, rebuild its tile cache, and centre the view on `ll`. Keeps
+/// the current zoom (same-scale hops look seamless). Returns false on open
+/// failure or if the sheet turns out not to contain `ll` after all.
+fn load_sheet_and_center(s: &mut AppState, new_path: std::path::PathBuf, ll: qct::LatLon) -> bool {
+    let new_qct = match qct::Qct::open(&new_path) {
+        Ok(q) => Arc::new(q),
+        Err(e) => {
+            eprintln!("gps: open {}: {e}", new_path.display());
+            return false;
+        }
+    };
+    let (cx, cy) = new_qct.georef.latlon_to_pixel(ll);
+    let (px_w, px_h) = new_qct.pixel_dimensions();
+    if !(cx >= 0.0 && cy >= 0.0 && cx <= px_w as f64 && cy <= px_h as f64) {
+        eprintln!("gps: {} does not actually contain the fix; skipping", new_path.display());
+        return false;
+    }
+    s.cache = TileCache::new(
+        new_qct.clone(),
+        s.renderer.device.clone(),
+        s.renderer.queue.clone(),
+        s.renderer.tile_bind_group_layout.clone(),
+        s.renderer.sampler.clone(),
+        TILE_CACHE_SIZE,
+    );
+    s.view.center_x = cx;
+    s.view.center_y = cy;
+    s.qct = new_qct;
+    s.current_path = new_path;
+    s.window.set_title(&format!("qct-view — {}", s.qct.header.long_title));
+    s.window.request_redraw();
+    true
 }
 
 /// Switch which route receives edits. Status print includes the destination
@@ -1110,6 +1293,44 @@ fn build_route_geometry(s: &AppState) -> Vec<RouteVertex> {
     out
 }
 
+/// Append a "you are here" marker for the latest GPS fix to the route vertex
+/// stream (it shares the route pipeline: NDC triangles, per-vertex colour). The
+/// marker is a white halo disc with a blue centre disc on top, so it reads
+/// against both light and dark map backgrounds. If the fix isn't on the current
+/// sheet the marker projects off-screen and is harmlessly clipped.
+fn append_gps_marker(out: &mut Vec<RouteVertex>, s: &AppState, fix: sensor::Fix) {
+    let ll = qct::LatLon { lat: fix.lat, lon: fix.lon };
+    let (mx, my) = s.qct.georef.latlon_to_pixel(ll);
+    let center = s.view.map_to_screen(mx, my);
+    let viewport_w = s.view.viewport_w.max(1.0);
+    let viewport_h = s.view.viewport_h.max(1.0);
+    let screen_to_ndc = |sp: (f64, f64)| -> [f32; 2] {
+        [
+            ((sp.0 / viewport_w) * 2.0 - 1.0) as f32,
+            (1.0 - (sp.1 / viewport_h) * 2.0) as f32,
+        ]
+    };
+    // (radius_px, colour), drawn outer→inner so the centre sits on top. Built
+    // in screen pixels then converted per-vertex to NDC, so it stays circular
+    // regardless of window aspect ratio.
+    const SEGMENTS: usize = 24;
+    let rings: [(f64, [f32; 3]); 2] = [
+        (11.0, [1.0, 1.0, 1.0]),   // white halo
+        (8.0, [0.10, 0.45, 0.95]), // blue centre
+    ];
+    for (radius, color) in rings {
+        for i in 0..SEGMENTS {
+            let a0 = (i as f64) / (SEGMENTS as f64) * std::f64::consts::TAU;
+            let a1 = ((i + 1) as f64) / (SEGMENTS as f64) * std::f64::consts::TAU;
+            let p0 = (center.0 + radius * a0.cos(), center.1 + radius * a0.sin());
+            let p1 = (center.0 + radius * a1.cos(), center.1 + radius * a1.sin());
+            out.push(RouteVertex { pos: screen_to_ndc(center), color });
+            out.push(RouteVertex { pos: screen_to_ndc(p0), color });
+            out.push(RouteVertex { pos: screen_to_ndc(p1), color });
+        }
+    }
+}
+
 /// Recompute the two-finger reference pinch state from the current touch set.
 /// Call this whenever a touch starts or ends so the *next* `Moved` event has
 /// the correct baseline. Also manages the swipe gesture's start anchor and
@@ -1404,11 +1625,15 @@ fn render(s: &mut AppState) {
 
     // Build route geometry CPU-side (NDC vertices). Allocated outside the
     // render pass so its buffer outlives the borrows the pass holds.
-    let route_verts: Vec<RouteVertex> = if s.routes.iter().any(|r| !r.points.is_empty()) {
+    let mut route_verts: Vec<RouteVertex> = if s.routes.iter().any(|r| !r.points.is_empty()) {
         build_route_geometry(s)
     } else {
         Vec::new()
     };
+    // Draw the GPS "you are here" marker in the same pass as the routes.
+    if let Some(fix) = s.last_fix {
+        append_gps_marker(&mut route_verts, s, fix);
+    }
     let route_buf = if !route_verts.is_empty() {
         Some(s.renderer.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("route verts"),
@@ -1505,6 +1730,15 @@ fn main() {
         std::path::PathBuf::from(r"C:\maps\OS Landranger\OS Landranger - Area 12.qct")
     };
     let mut at: Option<(f64, f64)> = None;
+    // GPS over NMEA/UDP. On by default — bind all interfaces so the fix arrives
+    // whichever adapter the iPhone USB tether comes up on. GPS2IP's default
+    // NMEA UDP port is 11123; override with --gps-port, disable with --no-gps.
+    let mut gps_enabled = true;
+    let mut gps_port: u16 = 11123;
+    // When set, dial this device over TCP and read its NMEA stream (GPS2IP Lite
+    // "Socket" mode, where the phone is the server). When unset, we instead bind
+    // and listen for UDP pushes (GPS2IP full, custom apps).
+    let mut gps_connect: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         if args[i] == "--at" && i + 1 < args.len() {
@@ -1518,6 +1752,18 @@ fn main() {
                 }
             } else {
                 eprintln!("--at expects LAT,LON (got {s:?})");
+            }
+            i += 2;
+        } else if args[i] == "--no-gps" {
+            gps_enabled = false;
+            i += 1;
+        } else if args[i] == "--gps-connect" && i + 1 < args.len() {
+            gps_connect = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--gps-port" && i + 1 < args.len() {
+            match args[i + 1].parse::<u16>() {
+                Ok(p) => gps_port = p,
+                Err(_) => eprintln!("--gps-port expects a port number (got {:?})", args[i + 1]),
             }
             i += 2;
         } else {
@@ -1541,7 +1787,40 @@ fn main() {
         }
     };
 
-    let event_loop = EventLoop::new().expect("event loop");
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
+
+    // Start the GPS listener before the window comes up so a fix that arrives
+    // during init can centre the opening view. The UDP thread forwards each fix
+    // into the winit loop via the proxy, which wakes `user_event`.
+    if gps_enabled {
+        if let Some(target) = gps_connect {
+            // TCP client mode (GPS2IP Lite: phone is the server). Default the
+            // port if the user gave a bare host.
+            let target = if target.contains(':') { target } else { format!("{target}:{gps_port}") };
+            let proxy = event_loop.create_proxy();
+            match sensor::spawn_tcp_client(target.clone(), move |fix| {
+                let _ = proxy.send_event(UserEvent::Gps(fix));
+            }) {
+                Ok(_) => println!(
+                    "gps: connecting out to {target} (TCP/NMEA — GPS2IP Lite; G toggles follow, --no-gps to disable)"
+                ),
+                Err(e) => eprintln!("gps: could not start TCP client for {target}: {e}; GPS disabled"),
+            }
+        } else {
+            let bind = format!("0.0.0.0:{gps_port}");
+            let proxy = event_loop.create_proxy();
+            match sensor::spawn_udp_listener(&bind, move |fix| {
+                // Loop closed (app exiting) is the only error; nothing to do.
+                let _ = proxy.send_event(UserEvent::Gps(fix));
+            }) {
+                Ok(_) => println!(
+                    "gps: listening on {bind} for NMEA/UDP (point a UDP-push app here; G toggles follow, --no-gps to disable)"
+                ),
+                Err(e) => eprintln!("gps: could not bind {bind}: {e}; GPS disabled"),
+            }
+        }
+    }
+
     let mut app = App::new(path, at, catalog);
     event_loop.run_app(&mut app).expect("run");
 }
